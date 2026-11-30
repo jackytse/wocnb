@@ -179,6 +179,11 @@ export async function initBuildNotificationActionHandler(deps: BuildNotification
     })
 
   await listenFn('cnb://build-notification-action', async (event) => {
+    // 诊断日志：收到 Rust 点击上报的第一个可观测点。若点击通知后 console
+    // 没有这条日志，说明断点在 Rust 侧 on_action（Windows toast 过期/进了
+    // 通知中心时点击不触发回调，属插件平台限制）；若有这条但窗口没弹，
+    // 则是窗口前置权限问题（见下方 show/setFocus）。
+    console.info('[build-notify-action] 收到点击上报：', event?.payload)
     // payload 可能缺失/畸形：resolveBuildNotificationIntent 对一切输入兜底
     // 且不抛异常，因此解析环节无需再包 try/catch
     const intent = resolveBuildNotificationIntent(event?.payload)

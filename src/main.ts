@@ -8,12 +8,22 @@ import { setupLayouts } from 'virtual:generated-layouts'
 import { createHead } from '@unhead/vue/client'
 import { invoke } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
-import { restoreSession, cnbToken, cnbUser, setUnauthorizedHandler } from './composables/useCnbAuth'
+import {
+  restoreSession,
+  cnbToken,
+  cnbUser,
+  setUnauthorizedHandler,
+  setTokenRefreshHandler,
+} from './composables/useCnbAuth'
 // 托盘菜单「退出登录」事件回调：只置模块级弹窗开关 ref（无组件上下文依赖）
 import { openLogoutConfirm } from './composables/useLogoutConfirm'
 // 旧版「最近打开」数据（localStorage）一次性迁移进 SQLite
 import { migrateRecentReposToDb } from './composables/useRecentRepos'
-import { refreshCliTokenIfNeeded } from './composables/useCnbCliAuth'
+import {
+  refreshCliTokenIfNeeded,
+  refreshCliTokenSilently,
+  startTokenAutoRefresh,
+} from './composables/useCnbCliAuth'
 import { initBuildWatcher } from './composables/useCnbBuildWatch'
 import { initBuildNotificationActionHandler } from './composables/useBuildNotificationAction'
 import { initNoticeDbSync } from './composables/useNoticeRestore'
@@ -392,6 +402,16 @@ app.use(i18n)
 app.use(router)
 app.use(ui)
 
+/**
+ * 401 静默续期注入（2026-12-01）：把 OAuth 刷新能力交给底层请求通道。
+ *
+ * 必须在 mount 之前完成注册 —— 组件 onMounted 里的首批 API 请求可能在
+ * access_token 刚过期的瞬间发出，注入晚了就会白挨一次 401 被踢下线。
+ * 回调返回 true 时 cnbRequest 会用新令牌自动重发原请求，用户无感；
+ * 返回 false（PAT 登录 / 非 Tauri / 刷新失败）则走原有登出跳转。
+ */
+setTokenRefreshHandler(refreshCliTokenSilently)
+
 app.mount('#app')
 
 // 登录态恢复：本地令牌存在但用户信息缺失/非法时，后台静默补全用户信息
@@ -401,6 +421,12 @@ app.mount('#app')
 // 登录态，由路由守卫引导到登录页重新授权。
 refreshCliTokenIfNeeded().then(async () => {
   await restoreSession()
+  // 启动运行时定时续期（2026-12-01）：每 5 分钟巡检一次，令牌临期前
+  // 自动用 refresh_token 换新。解决"应用连续运行超过 8 小时（access_token
+  // 官方寿命）后中途过期、下一次请求 401 被踢下线"的问题。
+  // 注意挂载时机：必须在 restoreSession 之后，避免启动续期与巡检并发
+  // 打两次 token 端点（OAuth 刷新是破坏性的，旧 refresh_token 会失效）。
+  startTokenAutoRefresh()
   // 会话恢复完成后再迁移旧版「最近打开」数据：restoreSession 会确定
   // 登录用户（set_tray_auth 同步进 Rust 槽位），迁移命令依赖它做账号
   // 归属；迁移幂等（upsert），失败保留 localStorage 下次重试

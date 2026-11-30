@@ -2120,6 +2120,14 @@ pub fn run() {
                     sn: extra_str(&extra, "sn"),
                     kind: extra_str(&extra, "kind"),
                 };
+                // 诊断日志：区分"点击未上报（Windows toast 过期/进了通知中心）"
+                // 与"已上报但前端没跳（权限/路由问题）"。日志插件仅 debug 启用，
+                // release 下 Tauri 默认仍会把 info 输出到 stderr（构建日志可查）。
+                log::info!(
+                    "[notification] 点击上报: action={} id={:?} repo={:?} sn={:?} kind={:?}",
+                    payload.action_id, payload.notification_id, payload.repo_path,
+                    payload.sn, payload.kind
+                );
                 if let Err(err) = app_handle.emit("cnb://build-notification-action", &payload) {
                     // emit 失败（事件名非法等）只影响"点击直达"，通知本身
                     // 已弹出，记日志即可，绝不 panic（panic 在后台线程会
@@ -2831,6 +2839,31 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
             "/tmp/wocnb-test/a.zip"
+        );
+    }
+
+    /// 通知点击直达所需的窗口前置权限必须在 capabilities 中显式声明。
+    ///
+    /// 回归背景：`core:window:default` 只含只读查询命令（is-visible/title 等），
+    /// **不含 show / setFocus**。前端通知点击 handler 调用
+    /// `getCurrentWindow().show()/setFocus()`，缺权限时静默失败（仅 console.warn），
+    /// 而路由跳转发生在隐藏窗口里 → 用户看到的就是"点了通知完全没反应"。
+    /// 该测试把这条机制契约锁进代码，防止未来清理 capabilities 时误删。
+    #[test]
+    fn test_notification_click_window_permissions_declared() {
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let path = std::path::Path::new(manifest_dir)
+            .join("capabilities")
+            .join("default.json");
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("读取 capabilities/default.json 失败: {err}"));
+        assert!(
+            content.contains("core:window:allow-show"),
+            "缺 core:window:allow-show：通知点击无法前置隐藏窗口，表现为点击无反应"
+        );
+        assert!(
+            content.contains("core:window:allow-set-focus"),
+            "缺 core:window:allow-set-focus：通知点击后窗口无法获得焦点"
         );
     }
 

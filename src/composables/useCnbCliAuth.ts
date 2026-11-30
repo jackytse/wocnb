@@ -19,7 +19,7 @@
  * - 令牌值只在 Rust ↔ 前端间流转，本模块不做任何 console 输出令牌内容；
  * - 网络一律走 Rust 命令（设备流全程不经过页面 fetch），无裸 fetch。
  */
-import { onScopeDispose, ref, type Ref } from 'vue'
+import { onScopeDispose, ref, watch, type Ref } from 'vue'
 import { useStorage } from '@vueuse/core'
 import { i18n } from '../i18n'
 import { clearDeniedScopes, isScopeDenied } from './useCnbScopeCache'
@@ -345,23 +345,29 @@ export function parseScopesFromTokenResponse(scope: string | null | undefined): 
  */
 
 /**
- * OAuth 令牌按需续期（应用启动时调用，先于 restoreSession）。
+ * 续期核心（2026-12-01 抽出，供启动续期 / 401 静默续期 / 定时巡检共用）。
  *
- * 仅当：Tauri 环境 + 登录方式为 oauth + 令牌临期（<10min）时触发。
- * 成功：更新本地令牌与过期时间（Rust 侧已同步写回 CLI 令牌文件）。
- * 失败（refresh_token 过期/被吊销等）：清登录态引导重新授权 —— 与 401
- * 拦截同语义（清干净，路由守卫自动跳登录页）。
- * @returns 是否执行了刷新（无论成败；未触发条件返回 false）
+ * 只负责「拿新令牌 → 写回登录态」，**不清理登录态** —— 清不清由调用方
+ * 按语境决定：启动时刷新失败要清（引导重新授权），401 时不能清（交给
+ * 401 拦截器统一处理，否则并发请求的清理会互相踩踏）。
+ *
+ * @param force true=跳过前端临期判定直接打 token 端点。401 场景必须开：
+ *              服务端已经判定令牌无效，不能因为本地 expiresAt 尚未临期
+ *              就放弃挽救；同时 Rust 在未临期时会返回 ~/.cnb/token 里的
+ *              当前值，可顺带修复「CLI 自行刷新后前端仍持旧令牌」的不同步。
+ * @returns 令牌当前是否可用（true 包括"未临期无需刷新"的情形）
  */
-export async function refreshCliTokenIfNeeded(): Promise<boolean> {
+async function doRefreshToken(force = false): Promise<boolean> {
   if (!isTauriEnv() || cnbAuthMethod.value !== 'oauth' || !cnbToken.value) {
     return false
   }
-  if (!isTokenExpiring(cnbTokenExpiresAt.value, Date.now())) {
-    return false
+  if (!force && !isTokenExpiring(cnbTokenExpiresAt.value, Date.now())) {
+    return true
   }
   try {
     const result = await refreshCliToken()
+    // 无论 refreshed 与否都以 CLI 侧令牌为准：refreshed=false 时 Rust
+    // 返回的是令牌文件当前值，正好覆盖「CLI 自行刷新、前端没同步」的场景
     cnbToken.value = result.accessToken
     cnbTokenExpiresAt.value = result.expiresAt
     // 顺手采集授权范围：真实刷新的响应里带 scope（采集说明见上方注释块）
@@ -370,7 +376,76 @@ export async function refreshCliTokenIfNeeded(): Promise<boolean> {
       cnbTokenScopes.value = scopes
     }
     return true
-  } catch {
+  }
+  catch {
+    return false
+  }
+}
+
+/**
+ * 并发去重：同一时刻只允许一次真实续期请求。
+ *
+ * 背景：`refreshAndRetry` 可能被多个在途请求同时触发（页面一屏拉 5 个
+ * 接口，令牌刚过期时 5 个 401 一起回来）。OAuth 刷新在服务端是破坏性的
+ * ——旧 access_token 立即作废、refresh_token 消费轮换——若各自刷新，
+ * 第一个成功会让后续 4 个拿着已作废的 refresh_token 失败，反而把会话搞死。
+ * 共享同一个 Promise 后所有等待者拿到同一份新令牌。
+ */
+let inflightRefresh: Promise<boolean> | null = null
+
+/**
+ * 401 静默续期（注入给 useCnbAuth 的 TokenRefreshHandler）。
+ *
+ * 与启动续期的两点区别：
+ * - 强制刷新（force=true）：401 是服务端给的权威失效信号，不被本地时钟
+ *   或 expiresAt 的滞后判断挡住；
+ * - 失败不清登录态：由 401 拦截器按既有语义统一登出，避免重复清理。
+ */
+export function refreshCliTokenSilently(): Promise<boolean> {
+  if (inflightRefresh) {
+    return inflightRefresh
+  }
+  inflightRefresh = doRefreshToken(true).finally(() => {
+    inflightRefresh = null
+  })
+  return inflightRefresh
+}
+
+/**
+ * 定时巡检续期（仅临期时才真正打 token 端点，未临期零网络开销）。
+ * 与 401 静默续期共享并发去重槽位，避免巡检与请求刷新互相踩踏。
+ */
+export function refreshCliTokenIfExpiring(): Promise<boolean> {
+  if (inflightRefresh) {
+    return inflightRefresh
+  }
+  inflightRefresh = doRefreshToken(false).finally(() => {
+    inflightRefresh = null
+  })
+  return inflightRefresh
+}
+
+/**
+ * OAuth 令牌按需续期（应用启动时调用，先于 restoreSession）。
+ *
+ * 仅当：Tauri 环境 + 登录方式为 oauth + 令牌临期（<10min）时触发。
+ * 成功：更新本地令牌与过期时间（Rust 侧已同步写回 CLI 令牌文件）。
+ * 失败（refresh_token 过期/被吊销等）：清登录态引导重新授权 —— 与 401
+ * 拦截同语义（清干净，路由守卫自动跳登录页）。
+ *
+ * 注意本函数保留原返回值语义：`true` 表示"执行过刷新"（无论成败），
+ * `false` 表示"未触发条件"，供 main.ts 的启动编排使用。
+ * @returns 是否执行了刷新
+ */
+export async function refreshCliTokenIfNeeded(): Promise<boolean> {
+  if (!isTauriEnv() || cnbAuthMethod.value !== 'oauth' || !cnbToken.value) {
+    return false
+  }
+  if (!isTokenExpiring(cnbTokenExpiresAt.value, Date.now())) {
+    return false
+  }
+  const ok = await doRefreshToken()
+  if (!ok) {
     // 刷新失败：令牌已不可用，清除登录态引导重新授权（不清 CLI 侧令牌 ——
     // Rust 侧刷新失败时未写文件，CLI 侧状态保持原样）
     logout()
@@ -378,8 +453,95 @@ export async function refreshCliTokenIfNeeded(): Promise<boolean> {
     cnbTokenExpiresAt.value = 0
     // 登录态已清，scope 缓存同步失效（避免下个会话误用旧令牌的权限结论）
     cnbTokenScopes.value = ''
-    return true
   }
+  return true
+}
+
+// ---------------------------------------------------------------------------
+// 运行时自动续期调度器（2026-12-01：修复"应用连续运行 >8h 被踢下线"）
+// ---------------------------------------------------------------------------
+
+/** 巡检间隔：每 5 分钟检查一次是否临期（8h 令牌 + 10min 阈值下绰绰有余） */
+const REFRESH_CHECK_INTERVAL_MS = 5 * 60 * 1000
+/** 续期失败后的退避间隔：网络抖动不该立刻把用户踢下线 */
+const REFRESH_RETRY_MS = 60 * 1000
+/** 连续失败几次才认定 refresh_token 真失效（过期/被吊销）并清登录态 */
+const MAX_REFRESH_FAILURES = 3
+
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+let refreshWatchStop: (() => void) | null = null
+let consecutiveFailures = 0
+
+/**
+ * 启动令牌自动续期（主窗口启动时调用一次；返回停止函数便于单测/热重载清理）。
+ *
+ * 为什么用固定间隔巡检而非 `setTimeout(expiresAt - margin)` 精确排期：
+ * 精确排期在「Rust 判定未临期、返回旧 expiresAt」时会算出 0ms 延迟，
+ * 形成每轮立即重排的忙循环，持续打 token 端点。固定 5 分钟巡检天然
+ * 没有这个边界问题，代价只是最多晚 5 分钟发现临期——相对 8h 寿命可忽略。
+ *
+ * 登录/登出/续期成功都会改 cnbToken / cnbTokenExpiresAt / cnbAuthMethod，
+ * 由 watch 统一触发重排，比在业务写入点逐个加调用可靠（写入点未来可能增加）。
+ * PAT 登录与未登录状态不排期（PAT 到期时间由用户在 CNB 侧管理，应用无权刷新）。
+ */
+export function startTokenAutoRefresh(): () => void {
+  stopTokenAutoRefresh()
+
+  const schedule = () => {
+    if (refreshTimer != null) {
+      clearTimeout(refreshTimer)
+      refreshTimer = null
+    }
+    if (!isTauriEnv() || cnbAuthMethod.value !== 'oauth' || !cnbToken.value) {
+      return
+    }
+    const delay = consecutiveFailures > 0 ? REFRESH_RETRY_MS : REFRESH_CHECK_INTERVAL_MS
+    refreshTimer = setTimeout(() => {
+      void (async () => {
+        const ok = await refreshCliTokenIfExpiring()
+        if (ok) {
+          consecutiveFailures = 0
+        }
+        else {
+          consecutiveFailures++
+          if (consecutiveFailures >= MAX_REFRESH_FAILURES) {
+            // 连续 3 次巡检失败：refresh_token 大概率真失效，清登录态
+            // 引导重新授权（语义与启动续期失败一致）
+            logout()
+            cnbAuthMethod.value = ''
+            cnbTokenExpiresAt.value = 0
+            cnbTokenScopes.value = ''
+            consecutiveFailures = 0
+            return
+          }
+        }
+        // 成功 → 重排常规巡检；失败 → 排退避重试
+        schedule()
+      })()
+    }, delay)
+  }
+
+  refreshWatchStop = watch(
+    [cnbToken, cnbTokenExpiresAt, cnbAuthMethod],
+    () => {
+      // 登录态发生任何变化都从干净状态重排：换令牌后旧失败计数不再适用
+      consecutiveFailures = 0
+      schedule()
+    },
+  )
+  schedule()
+  return stopTokenAutoRefresh
+}
+
+/** 停止自动续期并清理监听器（单测 / HMR 用，生产路径不需要主动调用） */
+export function stopTokenAutoRefresh(): void {
+  if (refreshTimer != null) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
+  refreshWatchStop?.()
+  refreshWatchStop = null
+  consecutiveFailures = 0
 }
 
 // ---------------------------------------------------------------------------

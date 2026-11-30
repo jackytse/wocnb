@@ -175,12 +175,21 @@ export async function restoreSession(): Promise<void> {
     return
   }
   try {
-    const response = await httpFetch(`${CNB_API_BASE}/user`, {
+    // 与 cnbRequest 同套路：401 时用新令牌重发一次，避免启动时 token
+    // 恰好跨过 8 小时边界就把用户踢走（刷新失败仍按原逻辑清登录态）
+    const doFetch = () => httpFetch(`${CNB_API_BASE}/user`, {
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${cnbToken.value}`,
       },
     })
+    let response = await doFetch()
+    if (response.status === 401) {
+      const retried = await refreshAndRetry(doFetch)
+      if (retried) {
+        response = retried
+      }
+    }
     if (responseIsUnauthorized(response.status)) {
       // 令牌已失效：清除本地登录态，路由守卫会自动引导到登录页
       logout()
@@ -281,7 +290,8 @@ export async function cnbFetchText(path: string, options: {
   accept?: string
   headers?: Record<string, string>
 } = {}): Promise<{ status: number, ok: boolean, text: string }> {
-  const response = await httpFetch(`${CNB_API_BASE}${path}`, {
+  // 与 cnbRequest 同套路：401 续期成功后用新令牌重发，认证头必须现读现用
+  const doFetch = () => httpFetch(`${CNB_API_BASE}${path}`, {
     headers: {
       // Accept 可由调用方覆盖（raw 文本需 text/plain；Rust 侧仅在未指定时兜底 JSON）
       Accept: options.accept || 'application/json',
@@ -289,7 +299,17 @@ export async function cnbFetchText(path: string, options: {
       ...options.headers,
     },
   })
-  // 401 与 cnbFetch 同语义：令牌失效，统一登出后返回（ok=false，调用方自然中断流程）
+  let response = await doFetch()
+  // 401 静默续期：重试仍 401 时由下方统一登出（这里不做递归，
+  // 重试走裸 doFetch，避免文本通道也套一层递归护栏）
+  if (response.status === 401) {
+    const retried = await refreshAndRetry(doFetch)
+    if (retried) {
+      response = retried
+    }
+  }
+  // 401 与 cnbFetch 同语义：续期失败即令牌失效，统一登出后返回
+  // （ok=false，调用方自然中断流程）
   if (response.status === 401) {
     handleUnauthorized()
   }
@@ -307,19 +327,22 @@ export async function cnbFetchText(path: string, options: {
  *
  * @param path 以 `/` 开头的 API 路径（不含 https://api.cnb.cool 前缀）
  */
-async function cnbRequest(path: string, options: RequestInit = {}): Promise<Response> {
+async function cnbRequest(path: string, options: RequestInit = {}, allowRetry = true): Promise<Response> {
+  // 抽成闭包而非在入口构造一次：401 续期成功后必须用**新令牌**重发，
+  // 认证头要在每次实际发请求时从 cnbToken 重新读取，否则重试仍带旧值。
+  const doFetch = () => httpFetch(`${CNB_API_BASE}${path}`, {
+    ...options,
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      // 令牌可能为空（登录前调用公开接口时），此时不发送认证头
+      ...(cnbToken.value ? { Authorization: `Bearer ${cnbToken.value}` } : {}),
+      ...options.headers,
+    },
+  })
   let response: Response
   try {
-    response = await httpFetch(`${CNB_API_BASE}${path}`, {
-      ...options,
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        // 令牌可能为空（登录前调用公开接口时），此时不发送认证头
-        ...(cnbToken.value ? { Authorization: `Bearer ${cnbToken.value}` } : {}),
-        ...options.headers,
-      },
-    })
+    response = await doFetch()
   }
   catch (err) {
     // 网络层异常（fetch reject / Rust 命令错误）：归一为 kind=network，
@@ -327,9 +350,20 @@ async function cnbRequest(path: string, options: RequestInit = {}): Promise<Resp
     console.error(`[cnb] network error on ${path}:`, err)
     throw new CnbApiError(i18n.global.t('auth.networkError'), undefined, 'network')
   }
+  // 401 静默续期（2026-12-01）：OAuth access_token 官方有效期仅 8 小时，
+  // 应用连续运行跨越该窗口时旧令牌必然过期。先用 refresh_token 换新并重发
+  // 一次，用户完全无感；allowRetry=false 是递归护栏 —— 重试后仍 401 必须
+  // 立刻走登出，杜绝「刷新→仍 401→再刷新」的死循环。
+  if (response.status === 401 && allowRetry) {
+    const retried = await refreshAndRetry(() => cnbRequest(path, options, false))
+    if (retried) {
+      return retried
+    }
+  }
   if (!response.ok) {
-    // 401 拦截器：令牌已失效 —— 清除本地登录态并跳转登录页（登录成功后
-    // 可通过 redirect 参数原路返回当前页面），再抛出异常中断调用链
+    // 401 拦截器：续期不可用/失败，令牌确定失效 —— 清除本地登录态并跳转
+    // 登录页（登录成功后可通过 redirect 参数原路返回当前页面），再抛出
+    // 异常中断调用链
     if (response.status === 401) {
       handleUnauthorized()
       throw new CnbApiError(i18n.global.t('auth.sessionExpired'), response.status, 'unauthorized')
@@ -513,6 +547,63 @@ function responseIsUnauthorized(status: number): boolean {
 // ---------------------------------------------------------------------------
 // 401 统一拦截器
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 令牌静默续期注入点（2026-12-01：解决 OAuth access_token 8h 到期被踢下线）
+// ---------------------------------------------------------------------------
+
+/**
+ * 令牌续期回调（由 useCnbCliAuth 在 main.ts 启动时注入）。
+ *
+ * 为什么用注入而不是直接 import useCnbCliAuth：
+ * - useCnbCliAuth 已经依赖本模块（cnbToken / cnbFetch / logout /
+ *   cnbUser），反向 import 会形成循环依赖，Vite 构建后可能拿到尚未
+ *   初始化的 TDZ 绑定，表现为随机的 "Cannot access before initialization"；
+ * - 注入把依赖方向固定为「底层请求通道不感知续期实现」，本模块的
+ *   401 语义保持自洽：有续期能力就先试，没有就按原逻辑登出。
+ *
+ * 返回值语义：
+ * - true  → 令牌已刷新（回调内部已写入 cnbToken），调用方应重发原请求；
+ * - false → 续期不可用或失败，调用方走原有 handleUnauthorized 清登录态。
+ */
+type TokenRefreshHandler = () => Promise<boolean>
+
+/** 模块级续期回调（null = 未注册，行为与改造前完全一致） */
+let tokenRefreshHandler: TokenRefreshHandler | null = null
+
+/**
+ * 注册令牌续期回调（main.ts 启动时调用一次）。
+ * 传 null 可注销，专供单测隔离用例之间的状态。
+ */
+export function setTokenRefreshHandler(handler: TokenRefreshHandler | null): void {
+  tokenRefreshHandler = handler
+}
+
+/**
+ * 401 时尝试静默续期并重发请求。
+ *
+ * 编排边界（重要）：
+ * - 只捕获**续期回调自身**的异常——续期失败等价于"无法挽救"，返回 null
+ *   交还调用方走登出，不能让"令牌失效"变成静默吞掉的死状态；
+ * - 不捕获 retry() 的异常——重试仍 401 时，内层 cnbRequest 已经处理过
+ *   登出并抛出 CnbApiError，让它原样冒泡，避免重复触发 handleUnauthorized。
+ *
+ * 并发去重由续期回调实现方负责（useCnbCliAuth 的 inflightRefresh），
+ * 本函数不持有状态：多个请求同时 401 时只会有一次真实 token 端点请求。
+ */
+async function refreshAndRetry<T>(retry: () => Promise<T>): Promise<T | null> {
+  if (!tokenRefreshHandler) {
+    return null
+  }
+  let refreshed: boolean
+  try {
+    refreshed = await tokenRefreshHandler()
+  }
+  catch {
+    return null
+  }
+  return refreshed ? await retry() : null
+}
 
 /**
  * 401 处理回调（由应用入口注入，composable 层不直接依赖 router 实例）。
