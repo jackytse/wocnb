@@ -21,7 +21,8 @@
  * - 点 Check updates：复用主应用的更新检查数据层（同通道口径、同节流），
  *   结果内联在底部状态栏；
  * - Settings：同一个通道打开主窗口的设置页；
- * - 电源按钮：plugin-process exit(0) 真正退出应用；
+ * - 电源按钮：首次点击就地展开二次确认条（确认退出 / 取消），确认后才
+ *   plugin-process exit(0)；不用模态——面板失焦即隐藏，模态会抢焦点；
  * - Esc / Ctrl+W（⌘W）：隐藏面板（Rust 端只隐藏不销毁；失焦隐藏双保险）。
  *
  * # 数据刷新
@@ -41,6 +42,13 @@ import { checkForUpdate } from '../composables/useAppUpdate'
 import { encodeRepoPathForRoute, formatRelativeTime } from '../utils'
 import { resolveRepoBadge } from './languageBadge'
 import { resolveEmptyState, type PanelEmptyState } from './emptyState'
+import {
+  QUIT_CONFIRM_TIMEOUT_MS,
+  reduceQuitIntent,
+  type QuitConfirmState,
+  type QuitIntent,
+  type QuitTransition,
+} from './quitConfirm'
 
 const { t } = useI18n()
 
@@ -204,14 +212,73 @@ async function onGoLogin(): Promise<void> {
   await openInMainWindow('/login')
 }
 
-/** 退出应用：与托盘菜单「退出应用」同路径（Rust app.exit(0)） */
-async function onQuit(): Promise<void> {
+/**
+ * 退出二次确认状态（用户诉求：点退出图标要先确认再退出）。
+ *
+ * 为什么用 ref 内联确认态而不是 window.confirm：面板失焦 250ms 就被 Rust
+ * 隐藏，模态弹窗会抢焦点导致整个面板消失，用户根本看不到确认框。这里在
+ * 底部原按钮位置把电源图标切换成「确认退出 / 取消」两个小按钮。
+ */
+const quitState = ref<QuitConfirmState>('idle')
+
+/** 确认态自动退回的定时器；null = 当前无定时器 */
+let quitTimeout: ReturnType<typeof setTimeout> | null = null
+
+/** 清掉旧定时器：状态切换/卸载时都要清，避免旧定时器误复位新的确认态 */
+function clearQuitTimeout(): void {
+  if (quitTimeout !== null) {
+    clearTimeout(quitTimeout)
+    quitTimeout = null
+  }
+}
+
+/**
+ * 把用户意图交给纯函数判定，并同步确认态与超时定时器。
+ *
+ * exit(0) 只在本函数返回的 exit 标志为真时才会被调用——未进入确认态
+ * 绝不可能退出；确认态被消费后定时器一并清除，杜绝连点二次退出。
+ */
+function applyQuitIntent(intent: QuitIntent): QuitTransition {
+  const transition = reduceQuitIntent(quitState.value, intent)
+  clearQuitTimeout()
+  quitState.value = transition.state
+  if (transition.state === 'confirming') {
+    // 兜底：用户把面板晾在确认态超过 8 秒自动退回，避免残留确认条误导
+    quitTimeout = setTimeout(() => {
+      quitTimeout = null
+      quitState.value = 'idle'
+    }, QUIT_CONFIRM_TIMEOUT_MS)
+  }
+  return transition
+}
+
+/** 点击电源图标：首次只展开确认条，绝不直接退出 */
+function onQuit(): void {
+  applyQuitIntent('request')
+}
+
+/**
+ * 点击「确认退出」：状态机放行才真正退出（与托盘菜单同路径 app.exit(0)）。
+ *
+ * 即使模板被误改（例如确认按钮被挪到默认态），idle + confirm 也会被
+ * 状态机拒绝，不会误退出。
+ */
+async function onQuitConfirm(): Promise<void> {
+  const transition = applyQuitIntent('confirm')
+  if (!transition.exit) {
+    return
+  }
   try {
     await exit(0)
   }
   catch (err) {
     console.warn('[wocnb] 退出应用失败:', err)
   }
+}
+
+/** 点击「取消」：收起确认条，恢复电源图标 */
+function onQuitCancel(): void {
+  applyQuitIntent('cancel')
 }
 
 /**
@@ -254,6 +321,9 @@ function refresh(): void {
   }
   // 检测结论与当前列表属于两次不同的"会话"，弹出时复位避免展示过期状态
   checkState.value = 'idle'
+  // 退出确认态同理：每次弹出（focus / tray-panel-shown）都强制复位，
+  // 既不继承上次没点完的确认条，也会清掉旧定时器
+  applyQuitIntent('reset')
 }
 
 onMounted(() => {
@@ -274,6 +344,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('focus', refresh)
   window.removeEventListener('keydown', onKeydown)
+  // 面板销毁前清掉确认态定时器，避免卸载后回调仍写 ref
+  clearQuitTimeout()
 })
 </script>
 
@@ -402,7 +474,44 @@ onBeforeUnmount(() => {
         {{ checking ? t('trayPanel.checking') : statusText }}
       </span>
 
-      <div class="ml-auto flex items-center gap-1 shrink-0">
+      <!-- 底部右侧：默认「设置 + 退出」；点退出后就地切换成确认条。
+           不用 window.confirm / 模态：面板失焦即被隐藏，模态抢焦点会让
+           用户连确认框都看不到。确认条用紧凑按钮 + 限宽文案，保证在
+           360px 面板内不溢出、不挤掉左侧「检测更新」。 -->
+      <div
+        v-if="quitState === 'confirming'"
+        class="ml-auto flex items-center gap-1 shrink-0"
+      >
+        <span
+          class="max-w-[108px] text-[11px] text-muted truncate"
+          :title="t('trayPanel.quitConfirm')"
+        >
+          {{ t('trayPanel.quitConfirm') }}
+        </span>
+        <button
+          type="button"
+          class="flex items-center gap-1 px-1.5 h-7 rounded-md text-[11.5px] text-error bg-error/10 hover:bg-error/20 whitespace-nowrap"
+          :aria-label="t('trayPanel.quitConfirmYes')"
+          :title="t('trayPanel.quitConfirmYes')"
+          @click="onQuitConfirm"
+        >
+          <UIcon name="i-lucide-power" class="size-[13px] shrink-0" />
+          <span class="whitespace-nowrap">{{ t('trayPanel.quitConfirmYes') }}</span>
+        </button>
+        <button
+          type="button"
+          class="flex items-center px-1.5 h-7 rounded-md text-[11.5px] text-default hover:bg-elevated whitespace-nowrap"
+          :aria-label="t('trayPanel.quitConfirmNo')"
+          :title="t('trayPanel.quitConfirmNo')"
+          @click="onQuitCancel"
+        >
+          {{ t('trayPanel.quitConfirmNo') }}
+        </button>
+      </div>
+      <div
+        v-else
+        class="ml-auto flex items-center gap-1 shrink-0"
+      >
         <button
           type="button"
           class="flex items-center gap-1.5 px-2 h-8 rounded-md text-[12.5px] text-default hover:bg-elevated whitespace-nowrap"

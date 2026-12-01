@@ -178,6 +178,10 @@ export default {
     failed: '检查失败',
     settings: '设置',
     quit: '退出应用',
+    // 退出二次确认：面板失焦即隐藏，故用就地确认条而非模态弹窗
+    quitConfirm: '确认退出应用？',
+    quitConfirmYes: '确认退出',
+    quitConfirmNo: '取消',
     // 可见性徽标（最近打开列表；visibility 为空/未知时不渲染）
     visPublic: '公开',
     visPrivate: '私有',

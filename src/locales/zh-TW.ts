@@ -171,6 +171,10 @@ export default {
     failed: '檢查失敗',
     settings: '設定',
     quit: '退出應用',
+    // 退出二次確認：面板失焦即隱藏，故用就地確認列而非模態彈窗
+    quitConfirm: '確認退出應用程式？',
+    quitConfirmYes: '確認退出',
+    quitConfirmNo: '取消',
     // 可見性徽標（最近開啟列表；visibility 為空/未知時不渲染）
     visPublic: '公開',
     visPrivate: '私有',

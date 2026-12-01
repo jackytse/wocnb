@@ -176,6 +176,10 @@ export default {
     failed: 'Check failed',
     settings: 'Settings',
     quit: 'Quit app',
+    // 退出二次确认：面板失焦即隐藏，故用就地确认条而非模态弹窗
+    quitConfirm: 'Quit app?',
+    quitConfirmYes: 'Quit',
+    quitConfirmNo: 'Cancel',
     // Visibility badge (Recently Opened list; hidden when visibility is empty/unknown)
     visPublic: 'Public',
     visPrivate: 'Private',
