@@ -166,6 +166,9 @@ export default {
   trayPanel: {
     title: 'Recently Opened',
     empty: 'No projects yet. Open one in the main window.',
+    // 未登录空态：recents 按账号隔离，未登录时列表必然为空（用户诉求：明确提示去登录）
+    loginRequired: 'Log in to see your recently opened projects.',
+    goLogin: 'Go to log in',
     checkUpdate: 'Check updates',
     checking: 'Checking…',
     latest: 'You\'re up to date',

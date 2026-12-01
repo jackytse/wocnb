@@ -787,6 +787,24 @@ fn set_tray_auth(app: tauri::AppHandle, username: String) -> Result<(), String> 
     Ok(())
 }
 
+/// 只读命令：托盘面板查询当前登录态（返回用户名，空串 = 未登录）。
+///
+/// 为什么单独开一条只读命令，而不是给 recent_repos_load 的返回值加字段：
+/// 那个命令主窗口也在用，改签名会波及无关的调用方；面板只想知道"登录没登录"，
+/// 直接读槽位影响面最小，且与托盘菜单、recent_repos 共用同一个账号来源，
+/// 不会出现两处口径不一致（主窗口登录后 set_tray_auth 同步槽位，面板下次
+/// 弹出即可读到最新态）。
+///
+/// 只返回用户名用于判空，非敏感凭据（令牌仍在钥匙串/localStorage）；
+/// mutex 中毒时按未登录降级，绝不把异常包装成"已登录"。
+#[tauri::command]
+fn get_tray_auth() -> String {
+    tray_auth_slot()
+        .lock()
+        .map(|guard| guard.trim().to_string())
+        .unwrap_or_default()
+}
+
 /// Tauri 命令：返回问候语。
 /// 用途：验证前端 JS 与 Rust 后端的 invoke 通信链路是否打通，
 /// 是 Tauri 官方模板的标准示例命令，也是集成测试的锚点。
@@ -1868,6 +1886,8 @@ pub fn run() {
             notice_db::recent_repos_upsert,
             // —— 托盘菜单登录态（登录/未登录渲染不同条目）——
             set_tray_auth,
+            // —— 托盘面板只读登录态（区分"未登录"/"已登录但无记录"空态）——
+            get_tray_auth,
             // —— 托盘左键快捷面板（活跃项目 + 检测更新 + 退出）——
             hide_tray_panel,
             tray_panel_open_target,
@@ -2397,10 +2417,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_menu_texts, build_header_map, clamp_window_size, greet, is_allowed_api_url,
-        is_allowed_image_url, next_available_path, normalize_tray_locale, parse_window_size,
-        sanitize_archive_name, tray_menu_texts, tray_panel_anchor, tray_rect_physical,
-        APP_MENU_ABOUT_ID,
+        app_menu_texts, build_header_map, clamp_window_size, get_tray_auth, greet,
+        is_allowed_api_url, is_allowed_image_url, next_available_path, normalize_tray_locale,
+        parse_window_size, sanitize_archive_name, tray_auth_slot, tray_menu_texts,
+        tray_panel_anchor, tray_rect_physical, APP_MENU_ABOUT_ID,
         APP_MENU_QUIT_ID, BUILD_NOTIFY_ACTION_TYPE_ID, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     };
     use std::collections::HashMap;
@@ -2570,6 +2590,33 @@ mod tests {
             assert!(!t.check_update.is_empty(), "check_update empty");
             assert!(!t.settings.is_empty(), "settings empty");
         }
+    }
+
+    /// 托盘登录态槽位读写：面板「未登录空态」判定的数据源。
+    ///
+    /// 未登录（空串）→ get_tray_auth 返回空，面板提示去登录；
+    /// 登录后 → 返回用户名，面板走「已登录但无记录」空态。
+    /// 槽位是进程内全局静态、跨测试共享，测试前后保存/恢复原值，
+    /// 避免与并行执行的其它用例互相污染。
+    #[test]
+    fn test_get_tray_auth_slot() {
+        let slot = tray_auth_slot();
+        let original = slot.lock().expect("读取原始登录态失败").clone();
+
+        // 未登录：空串槽位 → 面板应提示去登录
+        *slot.lock().expect("写入空登录态失败") = String::new();
+        assert_eq!(get_tray_auth(), "", "未登录时槽位为空");
+
+        // 已登录：写入用户名 → 面板应走「已登录但无记录」空态
+        *slot.lock().expect("写入用户名失败") = "alice".to_string();
+        assert_eq!(get_tray_auth(), "alice", "登录后应读到用户名");
+
+        // 脏值防御：纯空白按未登录处理（命令读取时 trim，与 set_tray_auth 写入归一一致）
+        *slot.lock().expect("写入空白登录态失败") = "   ".to_string();
+        assert_eq!(get_tray_auth(), "", "纯空白应视为未登录");
+
+        // 恢复原值，避免污染并行测试
+        *slot.lock().expect("恢复登录态失败") = original;
     }
 
     /// 应用菜单栏三语文案映射锁定（macOS 顶部 menu bar 多语言）：

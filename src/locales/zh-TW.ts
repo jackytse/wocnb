@@ -161,6 +161,9 @@ export default {
   trayPanel: {
     title: '最近開啟',
     empty: '還沒有開啟過項目，去主視窗逛逛吧',
+    // 未登入空態：最近專案依帳號隔離，未登入時列表必然為空（使用者訴求：明確提示去登入）
+    loginRequired: '登入後才能查看最近開啟的專案',
+    goLogin: '前往登入',
     checkUpdate: '檢測更新',
     checking: '正在檢查…',
     latest: '已是最新',

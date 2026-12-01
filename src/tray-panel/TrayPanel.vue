@@ -29,7 +29,8 @@
  * 最近访问记录存 SQLite（useRecentRepos → recent_repos 表，按登录
  * 账号隔离）。面板是常驻窗口，每次弹出都必须重新查询：主刷新信号是
  * Rust 在显示面板后 emit 的 `cnb://tray-panel-shown`，window focus
- * 作为兜底。
+ * 作为兜底。登录态同期从 Rust 只读命令 get_tray_auth 读取（独立 WebView
+ * 没有 cnbUser），用于区分「未登录」与「已登录但从没打开过仓库」两种空态。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -39,6 +40,7 @@ import { loadRecentRepos, recentRepos } from '../composables/useRecentRepos'
 import { checkForUpdate } from '../composables/useAppUpdate'
 import { encodeRepoPathForRoute, formatRelativeTime } from '../utils'
 import { resolveRepoBadge } from './languageBadge'
+import { resolveEmptyState, type PanelEmptyState } from './emptyState'
 
 const { t } = useI18n()
 
@@ -86,6 +88,28 @@ const statusText = computed(() => {
 
 /** 条目数量徽标文案（空列表也显示 0，与参考设计一致） */
 const repoCount = computed(() => recentRepos.value.length)
+
+/**
+ * 托盘登录态（Rust 槽位用户名）；null = 尚未读到（invoke 在途 / 读取失败）。
+ *
+ * 为什么前端不复用 cnbUser：面板是独立 WebView，跳过主窗口 restoreSession，
+ * 前端没有任何登录态；Rust 的 set_tray_auth 在主窗口登录/登出时同步槽位，
+ * 是跨窗口唯一可信来源。每次弹出都重新读取，不缓存旧结果。
+ */
+const trayUsername = ref<string | null>(null)
+
+/**
+ * 当前空态（纯函数判定，口径见 ./emptyState.ts）。
+ *
+ * 为什么要分两种（用户明确诉求）：最近项目按账号隔离，未登录时列表必然
+ * 为空。若和「已登录但从没打开过仓库」共用一句「还没有打开过项目」，用户
+ * 会以为是自己没用过，其实是压根没登录——所以未登录要明说并给登录入口，
+ * 已登录无记录则保留原提示，不打扰。
+ */
+const emptyState = computed<PanelEmptyState>(() => resolveEmptyState(repoCount.value, trayUsername.value))
+
+/** 是否为「未登录空态」：模板据此切换文案、图标与登录入口 */
+const loginRequired = computed(() => emptyState.value === 'logged-out')
 
 /**
  * 列表渲染数据：把「语言徽标」在渲染前算好。
@@ -167,6 +191,19 @@ async function onSettings(): Promise<void> {
   await openInMainWindow('/settings')
 }
 
+/**
+ * 「去登录」入口：走与条目/Settings 相同的 openInMainWindow 通道，
+ * 隐藏面板 → 前置主窗口 → 跳 /login（主窗口确认的登录页路由）。
+ *
+ * 为什么不会在主窗口已登录时误跳：该按钮只在「明确读到未登录」时空态出现；
+ * 即便 Rust 槽位短暂滞后于主窗口会话，main.ts 的路由守卫也会把已登录用户
+ * 访问 /login 直接弹回首页。这里不带 redirect 参数 → 登录成功后回首页，
+ * 符合"从托盘去登录"的心智。
+ */
+async function onGoLogin(): Promise<void> {
+  await openInMainWindow('/login')
+}
+
 /** 退出应用：与托盘菜单「退出应用」同路径（Rust app.exit(0)） */
 async function onQuit(): Promise<void> {
   try {
@@ -194,9 +231,27 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
-/** 每次弹出都重新读盘，保证列表反映主窗口最新访问记录 */
+/** 每次弹出都重新读盘 + 读登录态，保证列表与空态都反映主窗口最新状态 */
 function refresh(): void {
   loadRecentRepos()
+  // 登录态与列表同期刷新：主窗口登录后槽位由 set_tray_auth 同步，
+  // 面板下次弹出即可读到新用户名，空态随之切换（不缓存旧结果）。
+  if ('__TAURI_INTERNALS__' in window) {
+    invoke<string>('get_tray_auth')
+      .then((username) => {
+        trayUsername.value = username.trim()
+      })
+      .catch((err) => {
+        // 读取失败保持 null：判定函数把 null 当「登录态未知」，退回原有
+        // 空态文案，绝不在读不到登录态时误报「未登录」把用户误导去登录页。
+        trayUsername.value = null
+        console.warn('[wocnb] 读取托盘登录态失败:', err)
+      })
+  }
+  else {
+    // 浏览器 dev / vitest 无 Tauri 命令：按"未知"处理，保持原有空态
+    trayUsername.value = null
+  }
   // 检测结论与当前列表属于两次不同的"会话"，弹出时复位避免展示过期状态
   checkState.value = 'idle'
 }
@@ -291,15 +346,39 @@ onBeforeUnmount(() => {
         </span>
       </button>
 
-      <!-- 空态：未登录 / 从未打开过仓库（面板不提供登录入口，登录在主窗口） -->
+      <!-- 空态分两种（用户明确诉求）：未登录 → 明说「登录后才能查看」并给
+           可点的登录入口；已登录但无记录 → 沿用原有文案。登录态未知时
+           保守走原有空态，判定口径见 ./emptyState.ts -->
       <div
-        v-if="repoCount === 0"
+        v-if="emptyState !== 'none'"
         class="h-full flex flex-col items-center justify-center gap-2 px-8 text-center"
       >
-        <UIcon name="i-lucide-folder-clock" class="size-6 text-dimmed" />
-        <p class="text-[12px] text-muted leading-relaxed">
+        <UIcon
+          :name="loginRequired ? 'i-lucide-log-in' : 'i-lucide-folder-clock'"
+          class="size-6 text-dimmed"
+        />
+        <p
+          v-if="loginRequired"
+          class="text-[12px] text-muted leading-relaxed"
+        >
+          {{ t('trayPanel.loginRequired') }}
+        </p>
+        <p
+          v-else
+          class="text-[12px] text-muted leading-relaxed"
+        >
           {{ t('trayPanel.empty') }}
         </p>
+        <!-- 只在明确未登录时出现：点击隐藏面板、前置主窗口并跳 /login -->
+        <button
+          v-if="loginRequired"
+          type="button"
+          class="mt-1 flex items-center gap-1.5 px-3 h-8 rounded-md text-[12.5px] text-highlighted border border-default hover:bg-elevated"
+          @click="onGoLogin"
+        >
+          <UIcon name="i-lucide-log-in" class="size-[15px] text-muted shrink-0" />
+          <span class="whitespace-nowrap">{{ t('trayPanel.goLogin') }}</span>
+        </button>
       </div>
     </div>
 

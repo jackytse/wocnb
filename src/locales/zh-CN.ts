@@ -167,6 +167,9 @@ export default {
   trayPanel: {
     title: '最近打开',
     empty: '还没有打开过项目，去主窗口逛逛吧',
+    // 未登录空态：最近项目按账号隔离，未登录时列表必然为空（用户诉求：明确提示去登录）
+    loginRequired: '登录后才能查看最近打开的项目',
+    goLogin: '去登录',
     // 检测更新按钮的各状态文案（内联在底部状态栏，不使用 toast）
     checkUpdate: '检测更新',
     checking: '正在检查…',
