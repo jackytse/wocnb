@@ -1413,6 +1413,8 @@ export default {
       installDoneToast: 'Update installed. Restart the app to apply.',
       installMismatchToast: 'Manifest does not match this channel. Installation stopped.',
       checkFailed: 'Update check failed',
+      // Browser dev has no updater IPC: surface a clear, actionable error
+      checkUnsupported: 'Update checks are available in the desktop app only.',
       autoCheckHint: 'Checked automatically once per hour',
       autoCheckDesc: 'Current version {current}. Visit the Releases page to download.',
       // Auto check toggle (on by default; silent hourly check when enabled)

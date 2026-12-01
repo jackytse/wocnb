@@ -18,7 +18,7 @@ const toast = useAppToast()
  * - 启动后延迟 4 秒静默检查一次（避开首屏 GroupsMenu/用量等 API 请求高峰）；
  * - 同时启动每小时循环（startUpdateAutoCheckLoop 内部幂等）：每 1h tick，
  *   实际是否发请求由 maybeAutoCheckOnStartup 判定（Tauri 环境 + 自动检测
- *   开关打开 + 已登录 + 距上次成功检查 ≥ 1h）。
+ *   开关打开 + 距上次成功检查 ≥ 1h；manifest 公开，不依赖登录态）。
  * - 开关（默认开）在「设置 · 关于」控制；只有真的发现新版本才弹 toast
  *   （upToDate / 失败 / 关闭开关均静默，不骚扰用户）。
  */

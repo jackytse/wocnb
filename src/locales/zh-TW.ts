@@ -1403,6 +1403,8 @@ export default {
       installDoneToast: '更新已下載安裝完成，重啟應用後生效',
       installMismatchToast: '更新來源與所選更新通道不一致，已停止安裝',
       checkFailed: '檢測更新失敗',
+      // 瀏覽器 dev 無 updater IPC：給出可執行的明確提示，而非靜默失敗
+      checkUnsupported: '檢測更新需在桌面應用程式中使用',
       autoCheckHint: '每小時會自動檢測一次新版本',
       autoCheckDesc: '當前版本 {current}，請前往 Releases 頁下載',
       // 自動檢測更新開關（默認開；開啟後每小時靜默檢測一次）

@@ -108,7 +108,7 @@ async function openExternal(url: string) {
  * 为什么放在用户菜单里：关于页的按钮要三级点击才够得着（设置 → 关于），
  * 而"我想看看有没有新版"是典型的随手动作，菜单里一项直达更符合预期。
  * 与关于页/启动检查共享 useAppUpdate 的单例状态：这里查到的结果，随后
- * 打开关于页能看到同一份状态（status / latestRelease 已回填）。
+ * 打开关于页能看到同一份状态（status / latestVersion 已回填）。
  *
  * 结果呈现（弹窗 + toast 分工）：
  * - 发现新版本 → 弹出更新提示窗（UModal）：窗内「立即更新」→ 下载进度条

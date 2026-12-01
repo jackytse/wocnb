@@ -1,15 +1,22 @@
 /**
- * 应用自更新：检测（CNB Release 列表比对）+ 应用内热更新（macOS）。
+ * 应用自更新：检测（公开 updater manifest）+ 应用内热更新（macOS / Windows）。
  *
- * 检测与安装分两条线：
- * - 「检测」走 CNB Releases 数据层 fetchReleases（GET /{repo}/-/releases，
- *   scope repo-release:r），复用 useCnbAuth 统一请求链路（Rust
- *   cnb_http_request 直连，规避网关 TLS 风控）—— 通道（release/prerelease）、
- *   版本比较、通知编排都在这条线上；
- * - 「安装」走 tauri-plugin-updater（check → downloadAndInstall → relaunch），
- *   清单端点是 updater-manifest Release 的 latest.json（静态 URL，见
- *   tauri.conf.json plugins.updater），更新包由 CI 打包时签名、客户端内置
- *   公钥验签。
+ * 检测与安装现在共用**同一条数据线**：tauri-plugin-updater 的 check()。
+ * - 「检测」：check() 走 Tauri HTTP 客户端拉公开静态清单 latest.json
+ *   （端点见 tauri.conf.json plugins.updater.endpoints），**不需要 CNB 登录态**。
+ *   拿到 manifest 版本后在本模块做通道过滤（release/prerelease）、语义化
+ *   版本比较与通知编排；
+ * - 「安装」：同样是 check()（拿到与当前平台匹配的 update 项）→
+ *   downloadAndInstall → relaunch，更新包由 CI 签名、客户端内置公钥验签。
+ *
+ * ⚠️ 为什么不再走 CNB Release API（重大行为变更，2026-11 用户裁决）：
+ * 旧实现检测走 fetchReleases（GET /{repo}/-/releases，scope repo-release:r），
+ * 该端点匿名请求会返回 401（errcode=16 "user is not logged in"），全局拦截器
+ * 还会强制登出并跳登录页 —— 未登录用户点「检查更新」只会得到"检测失败"，
+ * 而安装链路的 manifest 明明是公开的（匿名 302 → CDN 200）。既然"安装不
+ * 需要登录，检测需要登录"的依赖可以拆，检测就统一改走公开 manifest：
+ * 未登录、自动检测、手动检测三条路径拿到的数据完全一致。fetchReleases
+ * 本身保留（仓库 Releases 页仍在用），只是本模块不再调用它。
  *
  * 为什么 Windows 历史上不参与热更新（2026-11-19 已解锁）：
  * 更新器必须依赖 NSIS/MSI 安装器产物替换，而 Windows 构建节点曾因
@@ -24,26 +31,25 @@
  * ⚠️ 旧版本客户端 / CI 降级链路仍可能遇到清单缺 windows 条目的情况，
  * installUpdate 捕获后降级为「前往 Releases 手动下载」的兜底逻辑**保留**。
  *
- * 检测通道：复用 Releases 数据层 fetchReleases（GET /{repo}/-/releases，
- * scope repo-release:r），走 useCnbAuth 统一请求链路（Rust cnb_http_request
- * 直连，规避网关 TLS 风控）。
- *
- * ⚠️ 为什么不用 GET /{repo}/-/releases/latest：swagger 明确它「仅返回标记为
- * latest 的**正式版本**」，而本项目 rc 阶段所有 Release 都是 prerelease=true、
- * is_latest=false → latest 恒 404，客户端会永远显示"已是最新"（rc.30 实测
- * 发现的功能性缺陷，详见 pickLatestRelease 注释）。
+ * 检测通道（release / prerelease）：manifest **不感知通道**，永远只有一条
+ * "最新版本"。因此通道判定改由本模块负责：manifest 版本号带预发布标识
+ * （如 0.1.0-rc.56）时，release 通道视为"该通道无更新"，prerelease 通道
+ * 正常提示。这与改造前"release 通道过滤掉所有 prerelease Release"的行为
+ * 完全一致 —— 默认 release 下新装用户检测不到 rc 更新是既定语义。
  *
  * 两个使用入口：
- * - maybeAutoCheckOnStartup()：登录后启动延迟静默检查 + 每小时循环 tick
- *   （1h 节流 + 自动检测开关守卫，由 layouts/default.vue 触发与启动循环），
- *   发现新版本在首页弹 toast；
- * - checkForUpdate()：设置 · 关于页「立即检查」按钮与侧边栏用户菜单
- *   「检查更新」动作，全量状态落单例 state。
+ * - maybeAutoCheckOnStartup()：启动延迟静默检查 + 每小时循环 tick
+ *   （Tauri 环境 + 1h 节流 + 自动检测开关三守卫，由 layouts/default.vue
+ *   触发与启动循环）。**没有登录守卫** —— manifest 是公开资源，未登录也
+ *   应能自动检测，这是本次修复的核心口径；
+ * - checkForUpdate()：设置 · 关于页「立即检查」按钮、侧边栏用户菜单
+ *   「检查更新」、托盘面板与托盘跳转 about 页的自动检查，全量状态落单例
+ *   state。
  *
- * 更新通道（release / prerelease）：用户可在「设置 · 关于」选择只看正式版
- * 还是连预发布版一起看（默认 prerelease —— 本项目 rc 阶段只有预发布版）。
- * 通道持久化在 localStorage，参与 pickLatestRelease 过滤，并按通道分别维护
- * 「已通知版本」去重记录。
+ * 通道持久化在 localStorage，参与上述过滤，并按通道分别维护「已通知版本」
+ * 去重记录。浏览器 dev 环境没有插件 IPC：checkForUpdate 返回明确的 error
+ * （提示在桌面客户端使用），不静默失败、不抛异常；installUpdate 返回
+ * 'unsupported'，口径一致。
  *
  * 应用内热更新（macOS）：检测到新版本后可在「设置 · 关于」一键安装 ——
  * 走 tauri-plugin-updater：check() 拉 updater-manifest 清单 → downloadAndInstall
@@ -52,10 +58,11 @@
  * plugins.updater，更新包签名由 CI 打包时生成（TAURI_SIGNING_PRIVATE_KEY）。
  *
  * 通道与热更新的交汇点（容易漏的坑）：updater 清单只维护「最新版本」一条
- * 记录，**不感知通道**。若用户选了 release 通道而清单指向 rc，直接装会把
- * 预发布版塞给"只要稳定版"的用户 —— 所以 installUpdate() 里校验
- * update.version 必须等于当前通道检测出的 latestVersion，不等则拒绝安装
- * 并引导手动下载。
+ * 记录，**不感知通道**。若用户选了 release 通道而清单指向 rc，检测阶段就会
+ * 判为"该通道无更新"并把 latestVersion 留空（installUpdate 因此返回
+ * 'no-update'）；即便漏过这一层，installUpdate() 还会校验 update.version
+ * 必须等于当前通道检测出的 latestVersion，不等则拒绝安装（'mismatch'）
+ * 并引导手动下载。两道闸门缺一不可。
  *
  * Windows 端降级（兜底保留）：自 2026-11-19 起清单含 windows-x86_64 条目
  * （NSIS setup.exe + .sig），Windows 与 macOS 一样走应用内更新；仅当
@@ -73,9 +80,8 @@
  */
 import { computed, ref } from 'vue'
 import { i18n } from '../i18n'
-import { isLoggedIn } from './useCnbAuth'
 import { pushAppNotice } from './useAppNotices'
-import { fetchReleases, type ReleaseItem } from './useCnbReleases'
+import type { ReleaseItem } from './useCnbReleases'
 import { sendAppSystemNotification } from './useCnbBuildWatch'
 
 // ---------------------------------------------------------------------------
@@ -146,7 +152,7 @@ function ensureAutoCheckLoaded(): void {
  *
  * - 落盘 '1'/'0'（不落 JSON 布尔，读侧按字符串严格比对，脏值自然回落默认）；
  * - 打开时若节流已到期会立即补查一次（maybeAutoCheckOnStartup 内部判定
- *   Tauri/登录/节流，不满足就静默跳过）——用户刚打开开关就想要结果；
+ *   Tauri/开关/节流，不满足就静默跳过）——用户刚打开开关就想要结果；
  * - 关闭不终止每小时循环的定时器（循环 tick 会因开关关闭而 no-op，
  *   停启定时器的生命周期交给调用方，避免开关抖动反复创建/销毁 timer）。
  */
@@ -162,7 +168,7 @@ export function setAutoCheckEnabled(value: boolean): void {
     // 写失败只影响下次启动能否记住选择，本次会话内已生效
   }
   if (value) {
-    // 打开开关：若距上次检查已超过 1h，立刻静默补查（非 Tauri/未登录内部跳过）
+    // 打开开关：若距上次检查已超过 1h，立刻静默补查（非 Tauri 内部跳过）
     void maybeAutoCheckOnStartup()
   }
 }
@@ -207,15 +213,6 @@ export function normalizeUpdateChannel(value: unknown): UpdateChannel {
     ? (value as UpdateChannel)
     : DEFAULT_UPDATE_CHANNEL
 }
-
-/**
- * 检查更新时拉取的 Release 条数。
- *
- * 列表接口按 created_at 倒序，最新版本必在前几条；取 30 条足以覆盖
- * 「连续补发多个版本」的场景，同时把响应体控制在几十 KB（每个 Release
- * 带 body 与 assets 元数据）。
- */
-const RELEASE_SCAN_PAGE_SIZE = 30
 
 /**
  * localStorage 键：最近一次「已通知过新版本」的版本号。
@@ -353,52 +350,26 @@ export function isNewerVersion(candidate: string, current: string): boolean {
 }
 
 /**
- * 从 Release 列表里挑出「最新的可用版本」。
+ * 清单版本是否允许进入指定更新通道（通道过滤的唯一入口）。
  *
- * 为什么不用 GET /{repo}/-/releases/latest —— 这是踩过的坑：
- * swagger 对该端点的描述是「获取指定仓库中最新的**正式版本**发布。仅返回
- * 标记为最新（latest）的版本」，而本项目 rc 阶段所有 Release 都是
- * prerelease=true、is_latest=false，于是 latest 恒 404 → 客户端（rc.30）
- * 点「检查更新」永远显示"已是最新"，功能实际失效。
+ * manifest 只有一条"最新版本"，没有 Release 的 isPrerelease 字段，因此改用
+ * **版本号里的预发布标识**判断：parseVersion('0.1.0-rc.56').prerelease =
+ * ['rc', '56']，非空即预发布。语义与改造前的 pickLatestRelease 完全一致：
+ * - release 通道：prerelease 非空 → 拒绝（"只要稳定版"的用户绝不接收 rc）；
+ * - prerelease 通道：rc 与正式版都放行，版本号比较交给 isNewerVersion。
  *
- * 选取规则：
- * - 跳过草稿：draft 未发布，用户在 Releases 页下载不到；
- * - 按**更新通道**过滤：release 通道只留 `prerelease === false` 的正式版
- *   （`undefined` 也排除 —— 通道字段缺失时保守当作预发布，绝不把 rc 当成
- *   正式版推给"只要稳定版"的用户）；prerelease 通道不过滤；
- * - 在**可解析版本号**的条目里取版本号最大者，而不是取列表第一条 ——
- *   补发旧版本（例如重发 rc.29）会让第一条不再是最大版本；
- * - 整列表都不可解析（非 semver tag）时退回第一条非草稿，交给调用方
- *   isNewerVersion 判定（解析失败一律不误报更新）。注意这里同样**在通道
- *   过滤之后**取，否则 release 通道会漏出预发布版。
+ * 注意解析失败（非 semver）返回 false —— 口径未知的清单绝不进入任何通道，
+ * 宁可不提示，也不能把脏数据当更新推送给用户。
  *
- * @param list    Release 列表（fetchReleases 归一化结果）
- * @param channel 更新通道（默认 DEFAULT_UPDATE_CHANNEL = release；
- *                显式默认值让老调用点与单测语义不变）
+ * @param version  manifest 版本号（已去掉前导 v）
+ * @param channel  当前更新通道
  */
-export function pickLatestRelease(
-  list: ReleaseItem[] | null | undefined,
-  channel: UpdateChannel = DEFAULT_UPDATE_CHANNEL,
-): ReleaseItem | null {
-  const usable = (Array.isArray(list) ? list : []).filter(item =>
-    !!item
-    && !item.isDraft
-    // release 通道：必须是明确的"非预发布"；字段缺失按预发布处理（保守）
-    && (channel === 'release' ? item.isPrerelease === false : true))
-  if (usable.length === 0) {
-    return null
+export function isVersionAllowedInChannel(version: string, channel: UpdateChannel): boolean {
+  const parsed = parseVersion(version)
+  if (!parsed) {
+    return false
   }
-  let best: ReleaseItem | null = null
-  for (const item of usable) {
-    // tagName 必须是可解析的语义化版本才参与比较（tag 形如 v0.1.0-rc.31）
-    if (!parseVersion(item.tagName || '')) {
-      continue
-    }
-    if (!best || isNewerVersion(item.tagName, best.tagName)) {
-      best = item
-    }
-  }
-  return best ?? usable[0] ?? null
+  return channel === 'release' ? parsed.prerelease.length === 0 : true
 }
 
 // ---------------------------------------------------------------------------
@@ -410,13 +381,19 @@ export type UpdateCheckStatus = 'idle' | 'checking' | 'upToDate' | 'available' |
 
 /** 一次检查的完整结果（调用方据此弹 toast / 渲染行内状态） */
 export interface UpdateCheckResult {
-  /** 是否发现新版本（仅 release 存在且能比较出更大版本时为 true） */
+  /** 是否发现新版本（仅 manifest 版本合法、通道放行且比本地新时为 true） */
   available: boolean
-  /** 最新版本号（去掉 tag 前导 v；无 release 时为空串） */
+  /** manifest 版本号（去掉前导 v；无可用更新 / 通道未放行时为空串） */
   latestVersion: string
   /** 本地当前版本（resolveCurrentVersion 失败时为空串） */
   currentVersion: string
-  /** 最新 Release 归一化条目（服务端 404 = 无任何 Release 时为 null） */
+  /**
+   * 最新 Release 归一化条目。
+   *
+   * 检测改走公开 manifest 后**不再拉取 Release 数据**，该字段恒为 null，
+   * 仅为兼容既有调用方而保留接口形状（不要在 UI 里依赖它取版本号 —— 用
+   * latestVersion；仓库 Releases 数据请走 useCnbReleases 的 fetchReleases）。
+   */
   release: ReleaseItem | null
   /** 本次检查使用的更新通道（调用方据此提示"通过哪个通道查的"） */
   channel: UpdateChannel
@@ -427,7 +404,14 @@ export interface UpdateCheckResult {
 // 模块级单例 state（与 useCnbAuth 的 cnbToken、通知面板单例同范式：
 // 多个组件/布局引用 useAppUpdate() 看到的是同一份数据）
 const currentVersion = ref('')
-const latestRelease = ref<ReleaseItem | null>(null)
+/**
+ * 当前通道检测出的可安装版本号（去前导 v）。
+ *
+ * 这是 manifest 版本号的唯一载体：UI 的"发现新版本 vX"读它，installUpdate
+ * 的通道校验也读它。无更新 / release 通道遇到 rc / 检查失败时一律为空串，
+ * 保证"界面没说有更新"与"不能安装"两件事永远同步。
+ */
+const latestVersion = ref('')
 const status = ref<UpdateCheckStatus>('idle')
 const lastError = ref('')
 /** 上次完成检查的时间戳（0 = 从未检查；只统计**成功**检查） */
@@ -490,7 +474,7 @@ export function setUpdateChannel(channel: UpdateChannel): void {
     // 写失败只影响下次启动能否记住选择，不影响本次会话内生效
   }
   status.value = 'idle'
-  latestRelease.value = null
+  latestVersion.value = ''
   lastError.value = ''
   checkedAt.value = 0
   writeLastCheckAt(0)
@@ -620,6 +604,21 @@ function writeLastNotifiedVersion(channel: UpdateChannel, version: string): void
   }
 }
 
+/**
+ * 供单测复位检查结果状态（生产代码不应调用）。
+ *
+ * currentVersion / latestVersion / status / checkedAt 都是模块级单例，用例之间
+ * 若不清空，"未检测过"类用例会被上一用例的 available 态污染。inFlight 不在
+ * 复位范围内（用例开始前不应有飞行中的请求，强行清空反而破坏防抖语义）。
+ */
+export function resetUpdateCheckStateForTest(): void {
+  currentVersion.value = ''
+  latestVersion.value = ''
+  status.value = 'idle'
+  lastError.value = ''
+  checkedAt.value = 0
+}
+
 /** 供单测复位自动检测开关状态（生产代码不应调用）：开关回默认开、落盘标记复位 */
 export function resetUpdateAutoCheckStateForTest(): void {
   autoCheckEnabled.value = DEFAULT_AUTO_CHECK_ENABLED
@@ -689,13 +688,28 @@ function maybeNotifyUpdateAvailable(result: UpdateCheckResult): void {
 /**
  * 执行一次更新检查（手动按钮 / 启动静默共用主流程）。
  *
+ * # 数据源
+ *
+ * tauri-plugin-updater 的 check() 拉公开 manifest（latest.json，静态 URL），
+ * 走 Tauri HTTP 客户端，**不读登录令牌、不触发 401**：这是"未登录也能检测"
+ * 的关键。check() 内部已按真实本地版本过滤过一次（manifest ≤ 本地时返回
+ * null），本模块再做通道 + 注入版本（单测）的比较。
+ *
+ * # 结果口径
+ *
+ * - 无 update / 版本解析失败 / release 通道遇 rc / 版本不比本地新 → upToDate，
+ *   latestVersion 留空（installUpdate 因而不会安装到"界面没说有"的版本）；
  * - 失败不抛异常：结果以 error 字段带回（静默场景调用方忽略即可，
- *   手动场景渲染到关于页），避免 toast 弹两层；
+ *   手动场景渲染到关于页），避免 toast 弹两层；浏览器 dev 缺插件 IPC 也走
+ *   这条路，给出"需在桌面客户端使用"的明确提示；
  * - 并发防抖：**同一通道**上一次检查未完成时直接复用其 Promise；
- * - 任何一次**成功**检查（含 404 无 Release）都记录 checkedAt 与
- *   localStorage 时间戳 —— 404 属正常业务态，不该导致反复重试；
+ * - 任何一次**成功**检查（含"manifest 版本不比本地新 / 该通道无更新"）都记录
+ *   checkedAt 与 localStorage 时间戳 —— 这些属正常业务态，不该反复重试；
+ *   平台缺条目等异常由插件抛 TargetNotFound，走失败分支（error）；
  * - 检查期间通道被切换 → 本次结果整体丢弃（不写状态、不通知），避免旧通道
- *   的结论污染新通道的界面。
+ *   的结论污染新通道的界面；
+ * - check() 返回的 Update 是 Rust 资源句柄，**所有分支**都要在 finally 里
+ *   close()（close 失败被吞掉），否则每小时自动检测会持续泄漏资源表条目。
  */
 export async function checkForUpdate(opts: { currentVersion?: string } = {}): Promise<UpdateCheckResult> {
   ensureChannelLoaded()
@@ -711,44 +725,91 @@ export async function checkForUpdate(opts: { currentVersion?: string } = {}): Pr
       // 本地版本号：调用方注入优先（单测），否则 Tauri getVersion
       const version = opts.currentVersion ?? await resolveCurrentVersion()
       currentVersion.value = version
-      // 拉 Release 列表后按版本号 + 通道挑最新（不能用 latest 端点，见
-      // pickLatestRelease 注释：它只认"标记为 latest 的正式版"，rc 恒 404）
-      const releases = await fetchReleases(APP_SOURCE_REPO, {
-        page: 1,
-        pageSize: RELEASE_SCAN_PAGE_SIZE,
-      })
-      // 等待期间用户切了通道：这次结果已无意义（当前界面属于新通道），
-      // 直接以"无更新"的形式返回且不写任何共享状态
-      if (updateChannel.value !== channel) {
-        return { available: false, latestVersion: '', currentVersion: version, release: null, channel, error: '' }
+      // 浏览器 dev 没有插件 IPC：不静默失败，也不让 import 抛难懂的底层错，
+      // 直接把可展示的提示作为 error 返回（与 installUpdate 'unsupported' 同口径）
+      if (!isTauriRuntime()) {
+        throw new Error(i18n.global.t('settings.about.checkUnsupported'))
       }
-      const release = pickLatestRelease(releases, channel)
-      latestRelease.value = release
-      checkedAt.value = Date.now()
-      writeLastCheckAt(Date.now())
-      if (!release) {
-        // 该通道下没有任何可用 Release：按"已是最新"处理，latestVersion 留空
-        status.value = 'upToDate'
-        return { available: false, latestVersion: '', currentVersion: version, release: null, channel, error: '' }
-      }
-      // tag 去前导 v 后比较（tag 形如 v0.1.0-rc.25，本地版本 0.1.0-rc.25）
-      const latestVersion = release.tagName.replace(/^v/, '')
-      const available = !!version && isNewerVersion(latestVersion, version)
-      status.value = available ? 'available' : 'upToDate'
-      if (available) {
+      const { check } = await import('@tauri-apps/plugin-updater')
+      // 公开静态清单：匿名可达，无需 Bearer，因此与登录态完全解耦
+      const update = await check()
+      // ⚠️ 资源句柄必须显式释放：check() 返回的 Update 对应 Rust 侧
+      // resources_table 里的一条条目（含 rawJson），JS 侧没有 GC finalizer，
+      // 不 close 就会在 WebView 生命周期内累积（自动检测每小时一次 +
+      // 用户连点手动检查）。用 try/finally 覆盖从拿到句柄到函数返回的
+      // **所有分支**：通道已变早退、noUpdate 各路径、available 成功路径、
+      // 以及中途抛异常（finally 先于外层 catch 执行）。
+      // installUpdate 里那次独立 check() 不在此列 —— 其句柄交给插件安装
+      // 流程管理，不要在那里 close。
+      try {
+        // 等待期间用户切了通道：这次结果已无意义（当前界面属于新通道），
+        // 直接以"无更新"的形式返回且不写任何共享状态
+        if (updateChannel.value !== channel) {
+          return { available: false, latestVersion: '', currentVersion: version, release: null, channel, error: '' }
+        }
+        // 「无更新」统一出口：清版本号（防止上次结果残留导致误装）+ 落成功
+        // 检查时间戳（正常业务态不重试）+ 置 upToDate
+        const noUpdate = (): UpdateCheckResult => {
+          latestVersion.value = ''
+          checkedAt.value = Date.now()
+          writeLastCheckAt(Date.now())
+          status.value = 'upToDate'
+          return { available: false, latestVersion: '', currentVersion: version, release: null, channel, error: '' }
+        }
+        // check() 返回 null 只表示 manifest 版本 ≤ 本地版本（插件内部已比较过）。
+        // 平台缺条目等异常会由插件抛 TargetNotFound，走下方 catch，不是 null。
+        if (!update) {
+          return noUpdate()
+        }
+        // manifest 版本去前导 v（形如 v0.1.0-rc.56 / 0.1.0-rc.56）后做通道过滤：
+        // 解析失败 → 不误报；release 通道遇到 rc → 按"该通道无更新"处理
+        const manifestVersion = (update.version || '').trim().replace(/^v/, '')
+        if (!isVersionAllowedInChannel(manifestVersion, channel)) {
+          return noUpdate()
+        }
+        const available = !!version && isNewerVersion(manifestVersion, version)
+        if (!available) {
+          return noUpdate()
+        }
+        // 只有"通道放行且确实更新"才写入最新版本号 —— UI 展示与安装校验共用它
+        latestVersion.value = manifestVersion
+        checkedAt.value = Date.now()
+        writeLastCheckAt(Date.now())
+        status.value = 'available'
         // 发现新版本：推系统通知 + 落通知面板记录（内部按通道+版本去重）。
         // 同步调用、内部无 await 前的分支（发送为 fire-and-forget），
         // checkForUpdate 返回时通知编排已完成，测试断言时序确定
-        maybeNotifyUpdateAvailable({ available, latestVersion, currentVersion: version, release, channel, error: '' })
+        maybeNotifyUpdateAvailable({
+          available,
+          latestVersion: manifestVersion,
+          currentVersion: version,
+          release: null,
+          channel,
+          error: '',
+        })
+        return { available, latestVersion: manifestVersion, currentVersion: version, release: null, channel, error: '' }
       }
-      return { available, latestVersion, currentVersion: version, release, channel, error: '' }
+      finally {
+        // close 失败不能变成新的失败面：吞掉异常，检查结论原样返回。
+        // typeof 防御是给测试替身/旧版插件留的兼容口（真实 Update 一定有 close）
+        if (update && typeof update.close === 'function') {
+          try {
+            await update.close()
+          }
+          catch {
+            // 资源表条目释放失败只影响内存，不影响本次检查结论
+          }
+        }
+      }
     }
     catch (err) {
-      // 401 已由全局拦截器登出（这里只负责把错误落到状态里）；
-      // 403（令牌缺 repo-release:r）/ 网络异常 → 关于页展示原始信息
+      // 失败原文直接展示（网络异常 / 清单格式错误 / 浏览器 dev 提示）。
+      // 不再有 401 登出副作用 —— 本链路完全不碰 CNB API
       const message = err instanceof Error ? err.message : String(err)
       // 通道已变则不把旧通道的失败写进新通道界面
       if (updateChannel.value === channel) {
+        // 上次检查残留的可安装版本必须清掉：失败状态下不能允许安装
+        latestVersion.value = ''
         lastError.value = message
         status.value = 'error'
       }
@@ -781,8 +842,9 @@ let autoCheckTimer: ReturnType<typeof setInterval> | null = null
  * 启动每小时自动检测循环（主窗口布局挂载时调用一次，幂等）。
  *
  * - 每 UPDATE_CHECK_INTERVAL_MS（1h）tick 一次，实际是否发请求由
- *   maybeAutoCheckOnStartup 判定（Tauri 环境 + 已登录 + 开关打开 +
- *   距上次成功检查 ≥ 1h）——所以 tick 频率与节流间隔取同一常量，
+ *   maybeAutoCheckOnStartup 判定（Tauri 环境 + 开关打开 +
+ *   距上次成功检查 ≥ 1h；manifest 公开，**不检查登录态**）——所以 tick
+ *   频率与节流间隔取同一常量，
  *   「每小时检测一次」的语义由两者共同保证；
  * - 首次 tick 在 1h 之后，启动时的即时检查由 maybeAutoCheckOnStartup
  *   的启动调用（layouts/default.vue）承担；
@@ -813,22 +875,22 @@ export function stopUpdateAutoCheckLoop(): void {
  * 循环 tick 调用，同一份守卫逻辑）。
  *
  * 前置条件（任一不满足直接返回 null，不发请求）：
- * - Tauri 环境（浏览器 dev 里 CNB API 无 CORS 头，检查必失败，跳过）；
+ * - Tauri 环境（浏览器 dev 里 updater 插件无 IPC，手动检查会明确报错，
+ *   自动路径则直接跳过，避免 dev 控制台刷错误）；
  * - 自动检测开关已打开（用户在设置 · 关于关闭后完全静默）；
- * - 已登录（repo-release:r 需要 Bearer 令牌）；
- * - 距上次成功检查 ≥ 1h（节流，避免循环 tick 与启动检查打重了 API）。
+ * - 距上次成功检查 ≥ 1h（节流，避免循环 tick 与启动检查打重了请求）。
+ *
+ * ⚠️ **没有登录守卫**：检测走公开 manifest，未登录用户同样该收到新版本
+ * 提示。这是本次修复的核心口径（旧实现的 isLoggedIn() 守卫已移除）。
  *
  * 返回 null = 本次没检查；调用方只在 result.available 时弹 toast。
  */
 export async function maybeAutoCheckOnStartup(opts: { currentVersion?: string, now?: number } = {}): Promise<UpdateCheckResult | null> {
-  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+  if (!isTauriRuntime()) {
     return null
   }
   ensureAutoCheckLoaded()
   if (!autoCheckEnabled.value) {
-    return null
-  }
-  if (!isLoggedIn()) {
     return null
   }
   if (!isAutoCheckDue(readLastCheckAt(), opts.now ?? Date.now())) {
@@ -888,7 +950,7 @@ function isTauriRuntime(): boolean {
  * 下载并安装检测到的更新（macOS 热更新主流程，关于页「一键更新」按钮）。
  *
  * # 流程
- * 1. 前置校验：Tauri 环境 + 当前通道已检测出最新版本（latestRelease）；
+ * 1. 前置校验：Tauri 环境 + 当前通道已检测出最新版本（latestVersion ref）；
  * 2. updater check()：拉 tauri.conf.json 配置的清单端点（updater-manifest
  *    Release 的 latest.json），拿到与当前平台匹配的更新项；
  * 3. **通道校验**：update.version 必须等于本通道检测出的 latestVersion，
@@ -910,8 +972,9 @@ export async function installUpdate(): Promise<UpdateInstallOutcome> {
   if (installStatus.value === 'downloading' || installStatus.value === 'installing') {
     return 'in-progress'
   }
-  // 期望版本 = 当前通道检测出的最新版本（没检测过就让用户先点「检查更新」）
-  const expected = (latestRelease.value?.tagName || '').replace(/^v/, '')
+  // 期望版本 = 当前通道检测出的最新版本（没检测过 / 该通道无更新时为空串，
+  // 直接返回 no-update，避免把 manifest 里的 rc 塞给 release 通道用户）
+  const expected = latestVersion.value.replace(/^v/, '')
   if (!expected) {
     return 'no-update'
   }
@@ -997,8 +1060,8 @@ export function useAppUpdate() {
   return {
     /** 本地当前版本号（检查后回填） */
     currentVersion,
-    /** 服务端最新 Release（404 无 Release 时为 null） */
-    latestRelease,
+    /** 当前通道检测出的最新可安装版本（无更新时为空串；UI 显示版本号用） */
+    latestVersion,
     /** 检查状态机（about 页按状态渲染行内提示） */
     status,
     /** 检查失败的错误信息（403 缺 scope / 网络异常原文） */

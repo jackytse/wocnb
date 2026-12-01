@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 设置 · 关于：应用版本（Tauri getVersion）、更新通道、检查更新、
- * 应用内热更新（macOS 一键更新 + 重启）、许可证。
+ * 应用内热更新（一键更新 + 重启）、许可证。
  *
  * 检查更新链路（useAppUpdate）：
  * - 手动：本页「立即检查」按钮 → checkForUpdate()，结果按状态机渲染在
@@ -10,15 +10,19 @@
  *   一次（1h 节流），可在本页开关控制（默认开），发现新版本在首页弹
  *   toast —— 两处共享 useAppUpdate 的模块级单例 state。
  *
- * 热更新链路（macOS）：发现新版本 → installUpdate()（updater 清单校验 +
- * 下载进度 + 验签安装）→ 用户点「重启完成更新」→ relaunchApp()。
- * Windows 端热更新不可用（清单缺平台条目 / 无安装器产物），UI 自动降级
- * 为「前往下载」手动路径。
+ * 热更新链路：发现新版本 → installUpdate()（updater 清单校验 + 下载进度 +
+ * 验签安装）→ 用户点「重启完成更新」→ relaunchApp()。清单缺当前平台条目
+ * （旧版清单 / CI 降级链路）时失败并保留「前往下载」手动兜底路径。
  *
- * 更新通道（release / prerelease）也在本页设置：通道决定"哪些 Release
- * 参与比较"，落盘在 useAppUpdate（localStorage），切换后立即重置检查状态，
- * 用户点「立即检查」即可用新通道拿到结果；通道同时约束热更新（清单版本
- * 与通道检测出的版本不一致时拒绝安装，防止 rc 被塞给正式版通道用户）。
+ * 检测数据源是**公开的 updater manifest**（tauri-plugin-updater check()），
+ * 不依赖 CNB 登录态：未登录也能检测；浏览器 dev 下检测结果带明确错误提示。
+ * 版本号来自 useAppUpdate 的 latestVersion ref（不是 Release 数据）。
+ *
+ * 更新通道（release / prerelease）也在本页设置：通道决定"manifest 版本能否
+ * 被采纳"（release 通道拒绝 rc），落盘在 useAppUpdate（localStorage），切换
+ * 后立即重置检查状态，用户点「立即检查」即可用新通道拿到结果；通道同时
+ * 约束热更新（清单版本与通道检测出的版本不一致时拒绝安装，防止 rc 被塞给
+ * 正式版通道用户）。
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -41,7 +45,7 @@ const toast = useAppToast()
 // 更新检测单例 state（与启动 toast 链路共享同一份数据）
 const {
   status,
-  latestRelease,
+  latestVersion,
   lastError,
   checkedAt,
   updateChannel,
@@ -87,8 +91,14 @@ onMounted(async () => {
 // 再点一次菜单不会重复检查——属可接受边缘（页面本就有「立即检查」按钮）
 watch(() => route.fullPath, maybeAutoCheck)
 
-/** 最新 Release 的 tag（供"发现新版本 vX"展示；无 Release 时显示 '-'） */
-const latestTag = computed(() => latestRelease.value?.tagName || '-')
+/**
+ * 供"发现新版本 vX"展示的版本号。
+ *
+ * 直接读 latestVersion（manifest 版本号，已去前导 v）——改造前这里读的是
+ * Release 的 tagName；manifest 不提供 Release 对象，所以不能再依赖它。
+ * available 状态下该 ref 必定非空，'-' 只是防御性兜底。
+ */
+const latestTag = computed(() => latestVersion.value || '-')
 
 /**
  * 更新通道下拉选项。
@@ -281,9 +291,9 @@ async function onInstallUpdate() {
         <p class="text-sm text-primary">
           {{ t('settings.about.newVersionFound', { version: latestTag }) }}
         </p>
-        <!-- 热更新区（macOS）：一键下载安装 → 重启生效。
-             Windows 端 installUpdate 会因清单缺平台条目走 failed，
-             与其他失败一样展示原文 + 保留手动下载按钮兜底 -->
+        <!-- 热更新区：一键下载安装 → 重启生效。
+             清单缺当前平台条目时走 failed，与其他失败一样展示原文 +
+             保留手动下载按钮兜底 -->
         <div class="flex items-center gap-3 flex-wrap">
           <!-- ready：安装完成，唯一动作是重启生效 -->
           <UButton
@@ -343,7 +353,7 @@ async function onInstallUpdate() {
       <p v-else-if="status === 'checking'" class="mt-2 text-xs text-dimmed">
         {{ t('settings.about.checking') }}
       </p>
-      <!-- 错误态：带服务端原文（403 缺 scope 时用户能直接看到缺哪个权限） -->
+      <!-- 错误态：带原文（浏览器 dev 的"需在桌面端使用"提示、网络异常等直接可读） -->
       <p v-else-if="status === 'error'" class="mt-2 text-xs text-error break-all">
         {{ t('settings.about.checkFailed') }}{{ lastError ? `: ${lastError}` : '' }}
       </p>
