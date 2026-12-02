@@ -25,6 +25,8 @@ import {
   startTokenAutoRefresh,
 } from './composables/useCnbCliAuth'
 import { initBuildWatcher } from './composables/useCnbBuildWatch'
+// 开机自启动：默认开启，启动时把持久化偏好与系统启动项对齐（失败只降级提示）
+import { initAppAutostart } from './composables/useAppAutostart'
 import { initBuildNotificationActionHandler } from './composables/useBuildNotificationAction'
 import { initNoticeDbSync } from './composables/useNoticeRestore'
 import { isNotificationsSlideoverOpen } from './composables/useDashboard'
@@ -447,6 +449,13 @@ refreshCliTokenIfNeeded().then(async () => {
  * 不要"顺手"改回布尔值。
  */
 initBuildWatcher()
+
+/**
+ * 开机自启动（2026-12-02）：应用挂载后把用户偏好（缺省=开）与系统启动项
+ * 对齐。与登录态无关 —— 未登录用户也能设置开机启动；插件 IPC 不可用时
+ * 函数内部静默 no-op。内部有 Promise 去重，不会重复写 LaunchAgent。
+ */
+void initAppAutostart()
 
 /**
  * 通知持久化联动（SQLite）：监听登录用户变化，登录/恢复会话时按账号

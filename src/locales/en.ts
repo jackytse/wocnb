@@ -1355,6 +1355,14 @@ export default {
       groupDesc: 'The group currently selected in the sidebar.',
       noGroup: 'No group selected',
       tokenManage: 'Manage access tokens',
+      // Launch at login (2026-12-02, enabled by default)
+      autostartTitle: 'Launch at login',
+      autostartDesc: 'Start WOCNB automatically when you sign in. You can turn it off here anytime.',
+      autostartEnable: 'Launch WOCNB at login',
+      autostartEnableDesc: 'When enabled, WOCNB starts automatically after you sign in.',
+      autostartUnsupported: 'Launch at login is unavailable in browser dev mode. Use the desktop app to change it.',
+      autostartFailed: 'Failed to change launch at login',
+      autostartFailedDesc: 'The system rejected the startup entry registration (missing permission or the app is outside the Applications folder). Try again later.',
     },
     appearance: {
       title: 'Appearance',

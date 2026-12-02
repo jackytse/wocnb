@@ -1345,6 +1345,14 @@ export default {
       groupDesc: '側邊欄目前選中的組織。',
       noGroup: '未選取組織',
       tokenManage: '管理存取權杖',
+      // 開機自啟動（2026-12-02，預設開）
+      autostartTitle: '開機自啟動',
+      autostartDesc: '登入系統時自動啟動 WOCNB，可隨時在這裡關閉。',
+      autostartEnable: '開機自動啟動',
+      autostartEnableDesc: '開啟後登入系統即自動執行 WOCNB（無須手動開啟）。',
+      autostartUnsupported: '瀏覽器偵錯環境不支援開機自啟動，請在桌面用戶端中設定。',
+      autostartFailed: '設定開機自啟動失敗',
+      autostartFailedDesc: '系統拒絕了啟動項註冊（可能缺少權限或應用程式不在「應用程式」資料夾），請稍後重試。',
     },
     appearance: {
       title: '外觀',

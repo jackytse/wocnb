@@ -15,12 +15,20 @@
  * 这样拆分的好处：设置页只渲染"当前事实"，不改写轮询状态，刷新/重进不会出现
  * "页面显示已开启但轮询其实没跑"的双份真相。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { cnbAvatarUrl, cnbGroupLogoUrl, cnbUser, selectedGroup } from '../../composables/useCnbAuth'
 import { CNB_TOKEN_MANAGE_URL } from '../../composables/useCnbAuth'
 import { useAppToast } from '../../composables/useAppToast'
+import {
+  autostartApplying,
+  autostartEnabled,
+  autostartFailed,
+  autostartSupported,
+  refreshAutostartState,
+  setAutostartEnabled,
+} from '../../composables/useAppAutostart'
 import {
   BUILD_NOTIFY_INTERVAL_OPTIONS,
   BUILD_NOTIFY_SCOPE_OPTIONS,
@@ -254,13 +262,55 @@ async function onSendTestNotify() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 开机自启动（默认开）
+// ---------------------------------------------------------------------------
+
+/**
+ * 进入设置页时从系统重新读取一次实际状态。
+ *
+ * 为什么需要：用户可能在 macOS「登录项」里手动删了启动项，此时本地偏好
+ * 仍是「开」，只显示偏好会造成「界面说开、系统其实不开」的双份真相。
+ * refreshAutostartState 会把读到的实际状态回写偏好，避免下次启动又自动开。
+ */
+onMounted(() => {
+  void refreshAutostartState()
+})
+
+/**
+ * 开关的双向绑定：getter 是单例 ref；setter 只在系统注册成功后才更新 ref。
+ *
+ * 为什么不用 v-model 直接绑：setAutostartEnabled 是异步的，若先乐观置位
+ * 再失败回滚，中间会有一帧「界面显示已开、实际没开」的假状态。这里让
+ * composable 在成功路径里唯一写 ref，失败时界面自动保持原状并弹 toast。
+ */
+const autostartSwitchModel = computed<boolean>({
+  get: () => autostartEnabled.value,
+  set: (value: boolean) => {
+    void onAutostartToggle(value)
+  },
+})
+
+/** 切换开机自启动：失败给出明确 toast（按钮 loading 由 applying 驱动） */
+async function onAutostartToggle(value: boolean): Promise<void> {
+  const ok = await setAutostartEnabled(value)
+  if (!ok) {
+    toast.add({
+      title: t('settings.general.autostartFailed'),
+      color: 'warning',
+      icon: 'i-lucide-circle-alert',
+    })
+  }
+}
+
 /**
  * 本页卡片顺序（模板中自上而下）与理由：
  * 1. 页面标题（UPageCard naked）；
  * 2. 登录账号 —— 用户最先确认"我现在是谁"；
  * 3. 当前组织 —— 决定构建通知关注范围的输入；
- * 4. 构建通知 —— 本版本主功能，紧跟其依赖项（组织）；
- * 5. 访问令牌 —— 低频的危险操作（换令牌需重新登录），放最后避免误点。
+ * 4. 开机自启动 —— 通用系统偏好，与登录态无关（未登录也能设置）；
+ * 5. 构建通知 —— 本版本主功能，紧跟其依赖项（组织）；
+ * 6. 访问令牌 —— 低频的危险操作（换令牌需重新登录），放最后避免误点。
  * 新增卡片时请插在合适语义位置，不要一律追加到末尾。
  */
 
@@ -331,6 +381,35 @@ async function onSendTestNotify() {
             {{ t('settings.general.groupDesc') }}
           </p>
         </div>
+      </div>
+    </UPageCard>
+
+    <!-- 开机自启动（默认开；macOS LaunchAgent / Windows 启动项） -->
+    <UPageCard
+      variant="subtle"
+      :title="t('settings.general.autostartTitle')"
+      :description="t('settings.general.autostartDesc')"
+    >
+      <div class="flex items-center gap-4 flex-wrap">
+        <div class="min-w-0 flex-1">
+          <p class="text-sm font-semibold text-highlighted">
+            {{ t('settings.general.autostartEnable') }}
+          </p>
+          <p v-if="!autostartSupported" class="text-xs text-dimmed mt-0.5">
+            {{ t('settings.general.autostartUnsupported') }}
+          </p>
+          <p v-else-if="autostartFailed" class="text-xs text-warning mt-0.5">
+            {{ t('settings.general.autostartFailedDesc') }}
+          </p>
+          <p v-else class="text-xs text-dimmed mt-0.5">
+            {{ t('settings.general.autostartEnableDesc') }}
+          </p>
+        </div>
+        <USwitch
+          v-model="autostartSwitchModel"
+          :loading="autostartApplying"
+          :disabled="!autostartSupported || autostartApplying"
+        />
       </div>
     </UPageCard>
 

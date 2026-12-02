@@ -1372,6 +1372,14 @@ export default {
       groupDesc: '侧边栏当前选中的组织。',
       noGroup: '未选中组织',
       tokenManage: '管理访问令牌',
+      // 开机自启动（2026-12-02，默认开）
+      autostartTitle: '开机自启动',
+      autostartDesc: '登录系统时自动启动 WOCNB，可随时在这里关闭。',
+      autostartEnable: '开机自动启动',
+      autostartEnableDesc: '开启后登录系统即自动运行 WOCNB（无需手动打开）。',
+      autostartUnsupported: '浏览器调试环境不支持开机自启动，请在桌面客户端中设置。',
+      autostartFailed: '设置开机自启动失败',
+      autostartFailedDesc: '系统拒绝了启动项注册（可能缺少权限或应用不在「应用程序」目录），请稍后重试。',
     },
     appearance: {
       title: '外观',

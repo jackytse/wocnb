@@ -1957,6 +1957,16 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         // process 插件：更新安装完成后 relaunch 重启应用（与 updater 配套）
         .plugin(tauri_plugin_process::init())
+        // autostart 插件：开机自启动。macOS 用 LaunchAgent（插件默认策略，
+        // 在 ~/Library/LaunchAgents 安装 plist，登录时由 launchd 拉起），
+        // Windows/Linux 由插件按系统启动项机制注册。
+        // 注意：这里只注册 IPC 能力，**不在此处 enable** —— 是否开机启动由
+        // 前端 useAppAutostart 依据持久化偏好决定（默认开），避免 Rust 侧
+        // 无条件注册导致"用户在设置里关掉后下次启动又被打开"的双份真相。
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         // window-state 插件：记住窗口位置 / 最大化 / 可见性 / 装饰 / 全屏
         // （落盘到 ~/Library/Application Support/<app>/.window-state.json）。
         //
