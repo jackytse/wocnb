@@ -1448,6 +1448,9 @@ export default {
       checkFailed: '检测更新失败',
       // 浏览器 dev 无 updater IPC：给出可执行的明确提示，而不是静默失败
       checkUnsupported: '检测更新需在桌面客户端中使用',
+      // 清单缺当前平台（发版过渡期常见）/ 网络失败：不再暴露插件英文原文
+      checkPlatformMissing: '当前更新清单暂未提供适用于此设备的安装包，请稍后重试或前往 Releases 页手动下载',
+      checkNetworkFailed: '无法连接到更新服务，请检查网络后重试',
       autoCheckHint: '每小时会自动检测一次新版本',
       autoCheckDesc: '当前版本 {current}，请前往 Releases 页下载',
       // 自动检测更新开关（默认开；开启后每小时静默检测一次）

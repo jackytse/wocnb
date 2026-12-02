@@ -645,6 +645,39 @@ export function resetUpdateNotifyStateForTest(): void {
 }
 
 /**
+ * 把 updater 插件的底层错误映射成用户可读的本地化文案。
+ *
+ * 背景（2026-12-02 用户反馈）：发版过渡期 updater-manifest 只有 windows 条目时，
+ * macOS 客户端检测更新弹出 "None of the fallback platforms `["darwin-aarch64-app",
+ * "darwin-aarch64"]` were found in the response `platforms` object" —— 纯底层英文，
+ * 用户会误以为应用坏了。实际含义只是「清单暂时缺当前平台包」，中性提示即可。
+ *
+ * 分类口径（保守匹配，宁可漏映射也不吞掉未知错误）：
+ * - 缺平台：fallback platforms / platforms object / TargetNotFound；
+ * - 网络：failed to fetch update manifest / network / dns / request；
+ * - 其它：保留原文供排查（例如清单签名校验失败必须让开发者看得见）。
+ */
+function normalizeUpdateError(rawMessage: string): string {
+  const lower = rawMessage.toLowerCase()
+  if (
+    lower.includes('fallback platforms')
+    || lower.includes('platforms object')
+    || lower.includes('targetnotfound')
+  ) {
+    return i18n.global.t('settings.about.checkPlatformMissing')
+  }
+  if (
+    lower.includes('failed to fetch update manifest')
+    || lower.includes('network')
+    || lower.includes('dns')
+    || lower.includes('error sending request')
+  ) {
+    return i18n.global.t('settings.about.checkNetworkFailed')
+  }
+  return rawMessage
+}
+
+/**
  * 发现新版本时的通知编排（系统通知 + 应用通知记录，按版本去重）。
  *
  * # 为什么放在数据层而不是调用方
@@ -803,9 +836,15 @@ export async function checkForUpdate(opts: { currentVersion?: string } = {}): Pr
       }
     }
     catch (err) {
-      // 失败原文直接展示（网络异常 / 清单格式错误 / 浏览器 dev 提示）。
-      // 不再有 401 登出副作用 —— 本链路完全不碰 CNB API
-      const message = err instanceof Error ? err.message : String(err)
+      // 错误归一化：插件底层英文原文（如 "None of the fallback platforms ... were
+      // found in the response `platforms` object"）对普通用户毫无意义，直接显示在
+      // 设置页会被当成应用故障。按可识别的两类错误映射成本地化提示：
+      //   · 清单缺当前平台条目（发版过渡期 / CI 降级链路常见）：中性说明 + 稍后重试；
+      //   · 清单拉取失败（网络 / DNS / 服务端）：明确是网络侧问题。
+      // 其余未知错误保留原文，避免归一化掩盖真实缺陷（开发排查需要）。
+      // 本链路完全不碰 CNB API，因此不再有 401 登出副作用。
+      const rawMessage = err instanceof Error ? err.message : String(err)
+      const message = normalizeUpdateError(rawMessage)
       // 通道已变则不把旧通道的失败写进新通道界面
       if (updateChannel.value === channel) {
         // 上次检查残留的可安装版本必须清掉：失败状态下不能允许安装

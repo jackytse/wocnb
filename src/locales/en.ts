@@ -1430,6 +1430,8 @@ export default {
       checkFailed: 'Update check failed',
       // Browser dev has no updater IPC: surface a clear, actionable error
       checkUnsupported: 'Update checks are available in the desktop app only.',
+      checkPlatformMissing: 'The update manifest does not include a package for this device yet. Try again later or download it manually from Releases.',
+      checkNetworkFailed: 'Could not reach the update service. Check your network and try again.',
       autoCheckHint: 'Checked automatically once per hour',
       autoCheckDesc: 'Current version {current}. Visit the Releases page to download.',
       // Auto check toggle (on by default; silent hourly check when enabled)

@@ -96,6 +96,7 @@ import {
   setUpdateChannel,
   useAppUpdate,
 } from '../useAppUpdate'
+import { i18n } from '../../i18n'
 
 beforeEach(() => {
   vi.unstubAllGlobals()
@@ -315,15 +316,35 @@ describe('checkForUpdate · 结果口径', () => {
     expect(await installUpdate()).toBe('no-update')
   })
 
-  it('manifest 拉取失败 → error 状态 + lastError 落地，不抛异常', async () => {
+  it('manifest 拉取失败 → error 状态 + 本地化网络提示，不抛异常、不暴露英文原文', async () => {
     checkMock.mockRejectedValue(new Error('failed to fetch update manifest'))
     const result = await checkForUpdate({ currentVersion: '0.1.0-rc.25' })
     expect(result.available).toBe(false)
-    expect(result.error).toContain('failed to fetch update manifest')
+    expect(result.error).toBe(i18n.global.t('settings.about.checkNetworkFailed'))
+    expect(result.error).not.toContain('failed to fetch update manifest')
     const state = useAppUpdate()
     expect(state.status.value).toBe('error')
-    expect(state.lastError.value).toContain('failed to fetch update manifest')
+    expect(state.lastError.value).toBe(i18n.global.t('settings.about.checkNetworkFailed'))
     expect(state.latestVersion.value).toBe('')
+  })
+
+  it('清单缺当前平台 → 本地化中性提示，不暴露 fallback platforms 英文原文', async () => {
+    checkMock.mockRejectedValue(new Error(
+      'None of the fallback platforms `["darwin-aarch64-app", "darwin-aarch64"]` were found in the response `platforms` object',
+    ))
+    const result = await checkForUpdate({ currentVersion: '0.1.0-rc.25' })
+    expect(result.available).toBe(false)
+    expect(result.error).toBe(i18n.global.t('settings.about.checkPlatformMissing'))
+    expect(result.error).not.toContain('fallback platforms')
+    const state = useAppUpdate()
+    expect(state.status.value).toBe('error')
+    expect(state.lastError.value).toBe(i18n.global.t('settings.about.checkPlatformMissing'))
+  })
+
+  it('未知错误保留原文（归一化不能掩盖真实缺陷）', async () => {
+    checkMock.mockRejectedValue(new Error('signature verification failed'))
+    const result = await checkForUpdate({ currentVersion: '0.1.0-rc.25' })
+    expect(result.error).toBe('signature verification failed')
   })
 
   it('浏览器 dev（无 Tauri IPC）→ 明确 error，不抛异常也不触发插件调用', async () => {

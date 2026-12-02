@@ -1420,6 +1420,8 @@ export default {
       checkFailed: '檢測更新失敗',
       // 瀏覽器 dev 無 updater IPC：給出可執行的明確提示，而非靜默失敗
       checkUnsupported: '檢測更新需在桌面應用程式中使用',
+      checkPlatformMissing: '目前更新清單尚未提供適用於此裝置的安裝包，請稍後重試或前往 Releases 頁面手動下載',
+      checkNetworkFailed: '無法連線至更新服務，請檢查網路後重試',
       autoCheckHint: '每小時會自動檢測一次新版本',
       autoCheckDesc: '當前版本 {current}，請前往 Releases 頁下載',
       // 自動檢測更新開關（默認開；開啟後每小時靜默檢測一次）
