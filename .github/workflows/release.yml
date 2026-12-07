@@ -86,22 +86,22 @@ jobs:
           # macOS arm64（Apple Silicon）：runner 原生架构，直接编
           - os: macos-latest
             label: macos-arm64
-            args: '--bundles app,dmg'
+            args: '--bundles app,dmg --config src-tauri/tauri.updater.conf.json'
           # macOS x64（Intel）：在 arm runner 上交叉编译，产物落到
           # target/x86_64-apple-darwin/ 下
           - os: macos-latest
             label: macos-x64
             rust-target: x86_64-apple-darwin
-            args: '--target x86_64-apple-darwin --bundles app,dmg'
+            args: '--target x86_64-apple-darwin --bundles app,dmg --config src-tauri/tauri.updater.conf.json'
           # Windows x64：正式版出 NSIS + WiX MSI 双产物（实际目标由下面
           # 「解析 Windows 打包目标」步骤按版本号动态写入 WIN_ARGS）
           - os: windows-latest
             label: windows-x64
-            args: '--bundles nsis,msi'
+            args: '--bundles nsis,msi --config src-tauri/tauri.updater.conf.json'
           # Linux x64：deb 包 + AppImage（便携版）
           - os: ubuntu-22.04
             label: linux-x64
-            args: '--bundles deb,appimage'
+            args: '--bundles deb,appimage --config src-tauri/tauri.updater.conf.json'
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -137,10 +137,10 @@ jobs:
           VERSION=$(node -p "JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version")
           PRERELEASE="${VERSION#*-}"
           if [ "$VERSION" != "$PRERELEASE" ] && printf '%s' "$PRERELEASE" | grep -q '[^0-9.]'; then
-            echo "WIN_ARGS=--bundles nsis" >> "$GITHUB_ENV"
+            echo "WIN_ARGS=--bundles nsis --config src-tauri/tauri.updater.conf.json" >> "$GITHUB_ENV"
             echo "版本 $VERSION 为预发布（标识 $PRERELEASE 含非数字字符）→ 仅出 NSIS"
           else
-            echo "WIN_ARGS=--bundles nsis,msi" >> "$GITHUB_ENV"
+            echo "WIN_ARGS=--bundles nsis,msi --config src-tauri/tauri.updater.conf.json" >> "$GITHUB_ENV"
             echo "版本 $VERSION 可用 MSI → 出 NSIS + MSI"
           fi
 
@@ -190,6 +190,13 @@ jobs:
       #   env 才会被 tauri build 读取（GitHub Secrets 不会自动进构建环境）。
       #   注意：dry-run（无 tag）不上传 Release，也就不会生成 latest.json ——
       #   清单聚合只在正式 tag 推送时发生；dry-run 只能验证 .sig 产物。
+      #
+      # ⚠️ 光有私钥还不够：主 tauri.conf.json 没有 createUpdaterArtifacts，
+      #   不生成 .app.tar.gz/.msi.zip/.nsis.zip 及其 .sig，tauri-action 就
+      #   「找不到签名文件」跳过 manifest（2026-12-07 首次 dry-run 实测：
+      #   日志只有 ad-hoc codesign，artifact 里零个 .sig）。因此所有矩阵的
+      #   args（含 Windows 动态 WIN_ARGS）都追加 --config 覆盖层，与 CNB
+      #   流水线 collect-updater-*.sh 的口径保持一致。
       - name: Build & release（tauri-action）
         uses: tauri-apps/tauri-action@v0
         env:
