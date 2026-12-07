@@ -184,11 +184,19 @@ jobs:
       # · prerelease：tag 含 "-"（如 v0.1.0-rc.23）→ 预发布，不占 latest；
       # · retryAttempts=3：四个矩阵任务并发创建同一 Release 有竞态（422），
       #   重试可吸收这种瞬时冲突；
-      # · includeUpdaterJson=false：本项目未接入 tauri updater，不生成 latest.json。
+      # · includeUpdaterJson=true：tauri-action 从 Release 附件的 .sig 聚合出
+      #   latest.json（updater manifest）。2026-12-07 用户要求验证 GitHub 侧
+      #   签名/清单能力：secret TAURI_SIGNING_PRIVATE_KEY 已配，必须显式注入
+      #   env 才会被 tauri build 读取（GitHub Secrets 不会自动进构建环境）。
+      #   注意：dry-run（无 tag）不上传 Release，也就不会生成 latest.json ——
+      #   清单聚合只在正式 tag 推送时发生；dry-run 只能验证 .sig 产物。
       - name: Build & release（tauri-action）
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # tauri build 用该私钥对 updater 产物（.app.tar.gz / .sig）签名；
+          # 私钥与 tauri.conf.json 的 pubkey 必须配对，否则客户端验签失败。
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
           projectPath: .
           includeRelease: true
@@ -196,7 +204,7 @@ jobs:
           releaseName: ${{ github.ref_type == 'tag' && format('WOCNB {0}', github.ref_name) || '' }}
           releaseDraft: false
           prerelease: ${{ github.ref_type == 'tag' && contains(github.ref_name, '-') }}
-          includeUpdaterJson: false
+          includeUpdaterJson: true
           retryAttempts: 3
           # Windows 用动态解析出的 WIN_ARGS（预发布版只出 NSIS），其余平台用矩阵配置
           args: ${{ runner.os == 'Windows' && env.WIN_ARGS || matrix.args }}
