@@ -229,21 +229,75 @@ jobs:
           retention-days: 7
 
   # ─────────────────────────────────────────────────────────────
-  # 第 4 步：标记正式 Release（2026-11-20 用户约定：**每次发版都必须
-  # 创建 Release 并作为 Latest 可见**）。
-  # 背景：tauri-action 的 prerelease 表达式对含 `-` 的 tag（所有 rc 版
-  # 都带 `-`）一律建成 Pre-release，GitHub Releases 页不显示「Latest」
-  # 标识，用户会误以为「没有生成最新版本的 release」。
-  # 此 job 在全部平台打包成功后，把该 Release 转正式 + 标记 Latest。
-  # 仅 tag 推送触发：手动 dry-run 不创建 Release，无需此步。
+  # 第 4 步：同步 updater manifest + 标记正式 Release。
+  #
+  # (1) updater manifest（热更新清单）：客户端 updater 读的是**固定 tag**
+  #     updater-manifest 下的 latest.json 附件（CNB 侧同名端点同口径），
+  #     而 tauri-action 默认只把 latest.json 附在本次版本 Release 上，
+  #     导致旧客户端永远读不到新清单。这里把版本 Release 的清单原样
+  #     复制到 updater-manifest Release，同名覆盖（下载 URL 恒定，
+  #     旧版本客户端无需改端点即可拿到新签名/新包地址）。
+  #
+  # (2) 标记 Latest（2026-11-20 用户约定：**每次发版都必须创建 Release
+  #     并作为 Latest 可见**）：tauri-action 的 prerelease 表达式对含 `-`
+  #     的 tag（所有 rc 版都带 `-`）一律建成 Pre-release，Releases 页
+  #     不显示「Latest」。此 job 把版本 Release 转正式 + 标记 Latest。
+  #     ⚠️ 顺序必须在同步 manifest **之后**：创建/更新 updater-manifest
+  #     Release 会抢占 Latest 标记，最后再设一次才能确保版本 Release 可见。
+  #
+  # 仅 tag 推送触发：手动 dry-run 不创建 Release，无需此 job。
   # ─────────────────────────────────────────────────────────────
   publish-release:
-    name: 标记正式 Release（Latest）
+    name: 发布 manifest 并标记正式 Release（Latest）
     needs: [build]
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     if: github.ref_type == 'tag'
     steps:
+      # 从版本 Release 下载 tauri-action 聚合好的全平台清单，先校验版本
+      # 与 tag 严格一致，避免把错版清单推给现网客户端（静默错版最危险）。
+      - name: 下载并校验版本 Release 的 latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'latest.json' \
+            --dir .
+          test -s latest.json
+          python3 - <<'PY'
+          import json, os
+          with open('latest.json', encoding='utf-8') as f:
+              data = json.load(f)
+          expected = os.environ['GITHUB_REF_NAME'].removeprefix('v')
+          actual = data.get('version')
+          print(f'manifest version: {actual}')
+          if actual != expected:
+              raise SystemExit(f'版本不一致：tag={expected} manifest={actual}')
+          print('platforms:', ', '.join(sorted((data.get('platforms') or {}).keys())))
+          PY
+
+      # updater-manifest tag 已存在但 GitHub 侧一直没有对应 Release：
+      # 首次用 gh release create 基于该 tag 建 Release，后续 upload --clobber
+      # 覆盖同名附件（URL 不变：/releases/download/updater-manifest/latest.json）。
+      - name: 同步 latest.json 到固定 updater-manifest Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view updater-manifest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload updater-manifest latest.json \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            echo '已覆盖 updater-manifest Release 的 latest.json'
+          else
+            gh release create updater-manifest latest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --title 'Updater manifest' \
+              --notes "Tauri updater 固定清单端点；每次发版覆盖 latest.json（当前 $GITHUB_REF_NAME）。"
+            echo '已创建 updater-manifest Release 并上传 latest.json'
+          fi
+
       - name: Pre-release 转正式并标记 Latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
