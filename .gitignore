@@ -40,6 +40,10 @@ tsconfig.node.tsbuildinfo
 release/
 out/
 
+# Python CI 辅助脚本（scripts/ci/*.py）的字节码缓存
+__pycache__/
+*.pyc
+
 # 本地分析上下文（swagger.json 约 1.1MB，仅作开发期比对用，不入库）
 .workbuddy/context/
 

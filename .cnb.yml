@@ -720,17 +720,20 @@ v*:
             export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH}"
             bash scripts/ci/release-upload.sh ./release
     #
-        # 热更新清单发布：把 latest.json 覆盖上传到**固定 tag** updater-manifest
-        # 的 Release（一次性预先创建好）。客户端 updater 端点是静态 URL
-        # （.../releases/download/updater-manifest/latest.json），每次发版覆盖
-        # 同名附件即完成"清单更新"，旧客户端下轮 check() 就能拿到新版本。
-        # 注意：CNB_BRANCH 是 release-upload.sh 的目标 tag 来源，这里覆写为
-        # updater-manifest —— release 本体（rc tag）的上传在上一阶段已完成。
+        # 热更新清单发布：2026-12-07 起改为「原子发布」，由 macOS 线唯一负责。
+        # 旧逻辑里 macOS / Windows 各自把本平台条目合并进 updater-manifest 的
+        # latest.json，先完成的一方先把 version 推进 → 另一平台客户端看到新版本
+        # 却找不到自己的签名 → TargetNotFound（用户看到「检测更新失败」）。
+        # 新脚本等版本 Release 中 darwin-aarch64 / windows-x86_64 的包与 .sig
+        # 全部齐全后才覆盖上传完整清单；资产不齐且上传已终态则保持现网旧清单。
+        # 客户端 schema 与平台键完全不变，老版本无需改代码即可向下兼容。
+        # 注意：清单来源改为 Release 资产（而非本机 release/latest.json），
+        # 本机那份只作为版本附件快照留存，不再参与线上发布。
         - name: publish-manifest
           script: |
             set -eu
             export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH}"
-            CNB_BRANCH=updater-manifest bash scripts/ci/release-upload.sh release/latest.json
+            bash scripts/ci/publish-complete-manifest.sh
     #
     # # ---- P3 release-windows：需已接入自托管 Windows 节点【未实测，启用前须空跑验证】----
     # # ⚠️ 自托管 Windows 的 stage 脚本默认走 PowerShell，不是 bash。
@@ -1543,12 +1546,14 @@ v*:
             powershell -NoProfile -File scripts/ci/release-upload.ps1 -Dir ./release
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
     #
-        # 热更新清单合并（Windows 侧条目）：把 windows-x64（NSIS setup.exe +
-        # .sig）写进 updater-manifest Release 的 latest.json（与 macOS 的
-        # publish-manifest 对称合并，机制见 scripts/ci/publish-manifest-windows.ps1
-        # 头注释）。签名缺失（三级降级到裸 exe）时脚本正常退出不发布。
+        # 热更新清单发布权唯一化（2026-12-07）：Windows 线不再写
+        # updater-manifest/latest.json。此前这里调用 publish-manifest-windows.ps1
+        # 做「下载现网清单 → 合并 windows-x86_64 → 上传」，与 macOS 线并发时会
+        # 把只含单平台的 version 推到现网，导致另一平台客户端 TargetNotFound。
+        # Windows 只需把安装包与 .sig 上传到本版本 Release（上一个 upload 阶段
+        # 已完成），macOS 的 publish-manifest 会等齐双平台后统一原子发布。
+        # 保留 stage 便于流水线可视化与日志对照；本 stage 恒为 no-op。
         - name: publish-manifest
           script: |
             $ErrorActionPreference = 'Stop'
-            powershell -NoProfile -File scripts/ci/publish-manifest-windows.ps1 -Dir ./release
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Write-Host '[manifest] Windows 不发布清单：由 macOS 线等齐双平台后统一原子发布'

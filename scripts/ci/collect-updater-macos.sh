@@ -7,10 +7,11 @@
 #      从 bundle 目录搬到 release/ 并按统一命名规范重命名 ——
 #      wocnb-<版本>-macos-<架构>.app.tar.gz[.sig]，随后由 release-upload.sh
 #      一起传到本次版本的 Release；
-#   2) 生成热更新清单 latest.json（Tauri updater v2 格式）到 release/，
-#      由 publish-manifest 阶段上传到固定 tag「updater-manifest」的 Release
-#      —— 客户端 updater 端点是**静态 URL**（tauri.conf.json plugins.updater），
-#      每次发版覆盖该 Release 上的同名附件即可让旧客户端永远拿到最新清单。
+#   2) 生成本地 latest.json **快照**（Tauri updater v2 格式）到 release/，
+#      随版本 Release 一起上传留存，方便人工核对；该文件**不参与线上发布**。
+#      2026-12-07 起线上 updater-manifest 由 scripts/ci/publish-complete-manifest.sh
+#      在等齐 macOS/Windows 双平台资产后从 Release 资产生成并原子覆盖上传，
+#      避免任一条流水线单独把 version 推进导致缺平台客户端 TargetNotFound。
 #
 # 清单格式（tauri-plugin-updater v2）：
 #   {
@@ -138,12 +139,11 @@ manifest = {
     },
 }
 
-# 双向合并（2026-11-19 起 Windows 也参与热更新）：现网清单若已是本次版本，
-# 保留其中非 darwin 平台条目（windows-x86_64 由 release-windows 的
-# publish-manifest 阶段写入）。两边各自"保留对方条目"即可消除
-# "后上传者覆盖先上传者"的竞态丢失窗口；版本不同（上一版旧清单）则整份替换。
-# ⚠️ 下载带 3 次重试（2026-11-19）：单次 DNS 抖动失败就"当空清单"会让
-# darwin-only 清单覆盖现网、静默丢掉 windows 条目（比上传失败更危险）。
+# 本地快照的兼容合并：现网清单若已是本次版本，保留其中非 darwin 条目，
+# 让版本 Release 附件里的 latest.json 看起来完整。⚠️ 这里的下载/合并与线上
+# 发布链路**无关**（2026-12-07 起 Windows 线不再写清单，macOS 线也从 Release
+# 资产生成权威清单），下载失败仅影响这份留存快照，不会动 updater-manifest。
+# 下载仍带 3 次重试，避免日志里出现误导性的"网络失败"告警。
 existing = None
 for attempt in range(1, 4):
     try:

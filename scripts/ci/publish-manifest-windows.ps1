@@ -1,6 +1,12 @@
 ﻿# =============================================================================
 # WOCNB - Windows 热更新清单发布（updater-manifest Release 的 latest.json 合并写入）
 #
+# 【已停用 2026-12-07】本脚本不再被 .cnb.yml 调用，保留仅作历史参考。
+# 旧实现里 Windows 线下载现网清单、合并 windows-x86_64 再上传，与 macOS 线
+# 并发时会先把只含单平台的 version 推到现网，导致另一平台客户端 TargetNotFound。
+# 现在 Windows 只上传安装包与 .sig，清单由 macOS 线的
+# scripts/ci/publish-complete-manifest.sh 等齐双平台后统一原子发布。
+#
 # 背景（2026-11-19，Windows 热更新链路）：
 #   macOS 线在 release-macos 的 publish-manifest 阶段生成并上传 latest.json
 #   （此前只有 darwin-aarch64 条目）。Windows 线现在也能产出 NSIS 安装包 +
