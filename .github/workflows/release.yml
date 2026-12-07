@@ -71,6 +71,40 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   # ─────────────────────────────────────────────────────────────
+  # 第 2.5 步：预创建唯一版本 Release（2026-12-07 rc.65 事故修复）
+  # 背景：tauri-action 的 getOrCreateRelease 在四个 matrix job 里并发执行，
+  # 而 GitHub 允许同一 tag 存在多个 Release —— rc.65 就裂成两个 Release，
+  # 附件和 manifest 各写一半（下载到的 manifest 缺 darwin-aarch64）。
+  # 这里在打包前串行建好 Release，四个 job 的 getOrCreateRelease 都会命中
+  # 同一个，彻底消除「多 Release + 清单分裂」竞态。
+  # dry-run 不建 Release：此 job 仍成功（否则 needs 它会连带跳过 build）。
+  # ─────────────────────────────────────────────────────────────
+  prepare-release:
+    name: 预创建唯一版本 Release
+    needs: [version-check, gates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 创建版本 Release（prerelease 占位）
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME 已存在，复用（不重复创建）"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "WOCNB $GITHUB_REF_NAME" --prerelease \
+              --notes "WOCNB $GITHUB_REF_NAME"
+            echo "已预创建 Release $GITHUB_REF_NAME"
+          fi
+
+      - name: 手动触发为 dry-run（跳过 Release 创建）
+        if: github.event_name == 'workflow_dispatch'
+        run: echo 'dry-run：不创建 Release，继续打包验证。'
+
+  # ─────────────────────────────────────────────────────────────
   # 第 3 步：四平台打包矩阵
   # fail-fast 必须关：单平台失败不应吞掉其他平台的产物（否则排查时什么也拿不到）。
   # macOS x64 用交叉编译（GitHub 已退役 macos-13 x64 runner，arm 机器交叉编译
@@ -78,7 +112,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────
   build:
     name: 打包（${{ matrix.label }}）
-    needs: [version-check, gates]
+    needs: [version-check, gates, prepare-release]
     strategy:
       fail-fast: false
       matrix:
@@ -184,19 +218,17 @@ jobs:
       # · prerelease：tag 含 "-"（如 v0.1.0-rc.23）→ 预发布，不占 latest；
       # · retryAttempts=3：四个矩阵任务并发创建同一 Release 有竞态（422），
       #   重试可吸收这种瞬时冲突；
-      # · includeUpdaterJson=true：tauri-action 从 Release 附件的 .sig 聚合出
-      #   latest.json（updater manifest）。2026-12-07 用户要求验证 GitHub 侧
-      #   签名/清单能力：secret TAURI_SIGNING_PRIVATE_KEY 已配，必须显式注入
-      #   env 才会被 tauri build 读取（GitHub Secrets 不会自动进构建环境）。
-      #   注意：dry-run（无 tag）不上传 Release，也就不会生成 latest.json ——
-      #   清单聚合只在正式 tag 推送时发生；dry-run 只能验证 .sig 产物。
+      # · includeUpdaterJson=false：tauri-action 的 manifest 聚合在四个 job
+      #   里并发「读-改-写」同一个 latest.json，rc.65 实测裂成两个 Release、
+      #   清单缺平台。改为在 publish-release job 里串行聚合（见第 4 步），
+      #   这里只负责产出 .sig 附件。
+      #   注意：私钥仍需显式注入 env（GitHub Secrets 不会自动进构建环境）。
       #
       # ⚠️ 光有私钥还不够：主 tauri.conf.json 没有 createUpdaterArtifacts，
-      #   不生成 .app.tar.gz/.msi.zip/.nsis.zip 及其 .sig，tauri-action 就
-      #   「找不到签名文件」跳过 manifest（2026-12-07 首次 dry-run 实测：
-      #   日志只有 ad-hoc codesign，artifact 里零个 .sig）。因此所有矩阵的
-      #   args（含 Windows 动态 WIN_ARGS）都追加 --config 覆盖层，与 CNB
-      #   流水线 collect-updater-*.sh 的口径保持一致。
+      #   不生成 .app.tar.gz/.msi.zip/.nsis.zip 及其 .sig（2026-12-07 首次
+      #   dry-run 实测：日志只有 ad-hoc codesign，artifact 里零个 .sig）。
+      #   因此所有矩阵的 args（含 Windows 动态 WIN_ARGS）都追加 --config
+      #   覆盖层，与 CNB 流水线 collect-updater-*.sh 的口径保持一致。
       - name: Build & release（tauri-action）
         uses: tauri-apps/tauri-action@v0
         env:
@@ -211,7 +243,7 @@ jobs:
           releaseName: ${{ github.ref_type == 'tag' && format('WOCNB {0}', github.ref_name) || '' }}
           releaseDraft: false
           prerelease: ${{ github.ref_type == 'tag' && contains(github.ref_name, '-') }}
-          includeUpdaterJson: true
+          includeUpdaterJson: false
           retryAttempts: 3
           # Windows 用动态解析出的 WIN_ARGS（预发布版只出 NSIS），其余平台用矩阵配置
           args: ${{ runner.os == 'Windows' && env.WIN_ARGS || matrix.args }}
@@ -229,57 +261,64 @@ jobs:
           retention-days: 7
 
   # ─────────────────────────────────────────────────────────────
-  # 第 4 步：同步 updater manifest + 标记正式 Release。
+  # 第 4 步：串行聚合 updater manifest + 标记正式 Release。
   #
   # (1) updater manifest（热更新清单）：客户端 updater 读的是**固定 tag**
   #     updater-manifest 下的 latest.json 附件（CNB 侧同名端点同口径），
-  #     而 tauri-action 默认只把 latest.json 附在本次版本 Release 上，
-  #     导致旧客户端永远读不到新清单。这里把版本 Release 的清单原样
-  #     复制到 updater-manifest Release，同名覆盖（下载 URL 恒定，
-  #     旧版本客户端无需改端点即可拿到新签名/新包地址）。
+  #     而 tauri-action 默认只把 latest.json 附在版本 Release 上，且不保证
+  #     并发聚合完整。这里从版本 Release 的 .sig 附件**串行**重建完整清单，
+  #     再覆盖上传到 updater-manifest（下载 URL 恒定，旧客户端无需改端点）。
   #
   # (2) 标记 Latest（2026-11-20 用户约定：**每次发版都必须创建 Release
-  #     并作为 Latest 可见**）：tauri-action 的 prerelease 表达式对含 `-`
-  #     的 tag（所有 rc 版都带 `-`）一律建成 Pre-release，Releases 页
-  #     不显示「Latest」。此 job 把版本 Release 转正式 + 标记 Latest。
+  #     并作为 Latest 可见**）：所有 rc 版 tag 含 `-`，tauri-action 会建成
+  #     Pre-release，Releases 页不显示「Latest」。此 job 把版本 Release
+  #     转正式 + 标记 Latest。
   #     ⚠️ 顺序必须在同步 manifest **之后**：创建/更新 updater-manifest
   #     Release 会抢占 Latest 标记，最后再设一次才能确保版本 Release 可见。
   #
   # 仅 tag 推送触发：手动 dry-run 不创建 Release，无需此 job。
   # ─────────────────────────────────────────────────────────────
   publish-release:
-    name: 发布 manifest 并标记正式 Release（Latest）
+    name: 聚合 manifest 并标记正式 Release（Latest）
     needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: github.ref_type == 'tag'
     steps:
-      # 从版本 Release 下载 tauri-action 聚合好的全平台清单，先校验版本
-      # 与 tag 严格一致，避免把错版清单推给现网客户端（静默错版最危险）。
-      - name: 下载并校验版本 Release 的 latest.json
+      - name: 检出聚合脚本
+        uses: actions/checkout@v6
+
+      # 从版本 Release 下载全部 .sig 与附件元数据，交给本地脚本串行聚合，
+      # 避免 tauri-action 并发「读-改-写」导致的清单分裂（rc.65 事故）。
+      - name: 串行聚合 latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          mkdir -p sigs
           gh release download "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
-            --pattern 'latest.json' \
-            --dir .
-          test -s latest.json
+            --pattern '*.sig' --dir sigs
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json assets > release-assets.json
           python3 - <<'PY'
-          import json, os
-          with open('latest.json', encoding='utf-8') as f:
+          import json
+          with open('release-assets.json', encoding='utf-8') as f:
               data = json.load(f)
-          expected = os.environ['GITHUB_REF_NAME'].removeprefix('v')
-          actual = data.get('version')
-          print(f'manifest version: {actual}')
-          if actual != expected:
-              raise SystemExit(f'版本不一致：tag={expected} manifest={actual}')
-          print('platforms:', ', '.join(sorted((data.get('platforms') or {}).keys())))
+          with open('assets.json', 'w', encoding='utf-8') as f:
+              json.dump(data['assets'], f, ensure_ascii=False)
+          print('Release assets:', len(data['assets']))
           PY
+          python3 scripts/ci/build-github-updater-manifest.py \
+            "${GITHUB_REF_NAME#v}" sigs assets.json latest.json
+          python3 -c "
+          import json
+          d = json.load(open('latest.json', encoding='utf-8'))
+          print('version:', d['version'])
+          print('platforms:', ', '.join(sorted(d['platforms'])))
+          "
 
-      # updater-manifest tag 已存在但 GitHub 侧一直没有对应 Release：
-      # 首次用 gh release create 基于该 tag 建 Release，后续 upload --clobber
+      # updater-manifest Release 已存在（rc.65 创建），用 upload --clobber
       # 覆盖同名附件（URL 不变：/releases/download/updater-manifest/latest.json）。
       - name: 同步 latest.json 到固定 updater-manifest Release
         env:
