@@ -118,15 +118,13 @@ def uploads_settled(status_payload: Dict[str, Any], build_id: str) -> Tuple[bool
 
 
 def make_get_json(token: str) -> Callable[[str, int], Dict[str, Any]]:
-    """构造带 CNB Bearer 令牌的 JSON GET 函数。"""
+    """构造 JSON GET 函数；token 为空时不带 Authorization（用于公开清单回读）。"""
+    headers = {"Accept": "application/vnd.cnb.api+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
     def get_json(url: str, timeout: int = 30) -> Dict[str, Any]:
-        request = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.cnb.api+json",
-            },
-        )
+        request = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     return get_json
@@ -288,15 +286,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.version:
         parser.error("缺少 --version / APP_VERSION")
-    token = os.environ.get("CNB_TOKEN", "")
-    if not token:
-        parser.error("缺少 CNB_TOKEN")
-    get_json = make_get_json(token)
-    get_text = make_get_text()
-
+    # 回读的是公开下载 URL（会 302 到 asset.cnb.cool），不能把 CNB
+    # Authorization 头带到另一个域，否则部分 CDN 会拒绝 → 误报自校验失败。
     if args.verify_url:
         try:
-            remote = get_json(args.verify_url, 60)
+            remote = make_get_json("")(args.verify_url, 60)
         except Exception as err:
             print(f"[manifest] 自校验失败：清单回读失败：{err}", file=sys.stderr, flush=True)
             return 1
@@ -310,6 +304,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.slug:
         parser.error("缺少 --slug / CNB_REPO_SLUG_LOWERCASE")
+    token = os.environ.get("CNB_TOKEN", "")
+    if not token:
+        parser.error("缺少 CNB_TOKEN")
+    get_json = make_get_json(token)
+    get_text = make_get_text()
     slug = args.slug.lower()
     try:
         manifest = poll_and_build(
